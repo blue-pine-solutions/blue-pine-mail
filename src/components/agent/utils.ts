@@ -1,4 +1,8 @@
+import type { Translator } from "../../lib/i18n/utils";
 import type { KeyboardEvent } from "react";
+// The explicit extension lets the node:test suite load this file directly.
+// @ts-expect-error TS5097: allowImportingTsExtensions is off
+import { mcpCallDetail } from "../../lib/agent/mcp/activity-utils.ts";
 import type { AgentActionProposal, AgentDraftAction, AgentEmailReference, AgentEvent, AgentMessage, AgentTurn, QueuedAgentMessage } from "./types";
 
 export function enqueueAgentMessage(messages: QueuedAgentMessage[], text: string): QueuedAgentMessage[] {
@@ -133,7 +137,8 @@ export function groupAgentMessages(messages: AgentMessage[]): AgentTurn[] {
 		if (item.role === "user" || !turns.length) turns.push({ id: item.id, user: null, assistant: null, activity: [], durationMs: null, running: false });
 		const turn = turns[turns.length - 1]!;
 		if (item.role === "user") turn.user = item;
-		else if (item.role === "assistant" || item.role === "system") turn.assistant = item;
+		// A reply resumed after an approval adds to the one before it.
+		else if (item.role === "assistant" || item.role === "system") turn.assistant = turn.assistant ? { ...item, content: [turn.assistant.content, item.content].filter(Boolean).join("\n\n") } : item;
 		else turn.activity.push(item);
 	}
 	for (const turn of turns) {
@@ -154,18 +159,35 @@ export function formatAgentDuration(durationMs: number): string {
 	return `${Math.floor(seconds / 60)}m ${String(seconds % 60).padStart(2, "0")}s`;
 }
 
-export const AGENT_TOOL_LABELS: Record<string, { running: string; completed: string; description: string }> = {
-	list_emails: { running: "Listing emails...", completed: "Listed emails", description: "Listed email in the selected mailbox folder." },
-	get_email: { running: "Reading email...", completed: "Read email", description: "Read an email and its attachment details." },
-	get_thread: { running: "Reading thread...", completed: "Read thread", description: "Read the conversation containing an email." },
-	search_emails: { running: "Searching email...", completed: "Searched email", description: "Searched email subjects and bodies in this mailbox." },
-	draft_email: { running: "Drafting email...", completed: "Drafted email", description: "Saved a new email draft for review. No email was sent." },
-	draft_reply: { running: "Drafting reply...", completed: "Drafted reply", description: "Saved a reply draft for review. No email was sent." },
-	mark_email_read: { running: "Preparing read status...", completed: "Prepared read status", description: "Prepared an email read status change for approval." },
-	move_email: { running: "Preparing email move...", completed: "Prepared email move", description: "Prepared an email move for approval." },
-	move_emails: { running: "Preparing email moves...", completed: "Prepared email moves", description: "Prepared email moves for approval." },
-	discard_draft: { running: "Preparing draft removal...", completed: "Prepared draft removal", description: "Prepared an assistant draft removal for approval." },
-};
+export const AGENT_CHANGE_TOOL_NAMES = ["star_emails", "snooze_emails", "move_to_folder", "set_follow_up", "create_inbox_rule", "unsubscribe_sender", "save_template", "add_note"] as const;
+
+export function isAgentChangeAction(action: string): action is typeof AGENT_CHANGE_TOOL_NAMES[number] {
+	return (AGENT_CHANGE_TOOL_NAMES as readonly string[]).includes(action);
+}
+
+export const AGENT_TOOL_NAMES = [
+	"list_emails", "get_current_email", "list_templates", "get_template", "read_file", "propose_emails", "read_attachment", "search_contacts", "list_folders", "list_follow_ups", "search_docs", ...AGENT_CHANGE_TOOL_NAMES, "mcp_list_servers", "mcp_list_tools", "mcp_call_tool", "get_email", "get_thread", "search_emails", "draft_email", "draft_reply", "mark_email_read", "move_email", "move_emails",
+	"discard_draft", "get_schedule", "search_events", "get_event", "create_event", "update_events", "delete_events", "find_free_time", "get_calendars",
+] as const;
+
+type AgentToolName = typeof AGENT_TOOL_NAMES[number];
+
+function agentToolText(name: string | null | undefined, part: "running" | "completed" | "description", t: Translator): string | null {
+	return (AGENT_TOOL_NAMES as readonly string[]).includes(name ?? "") ? t(`agent.tool.${name as AgentToolName}.${part}`) : null;
+}
+
+export function activeAgentTool(messages: AgentMessage[]): AgentMessage | null {
+	for (let index = messages.length - 1; index >= 0; index--) {
+		const item = messages[index]!;
+		if (item.role === "user") break;
+		if (item.role === "tool" && item.toolState === "running") return item;
+	}
+	return null;
+}
+
+export function activeAgentToolLabel(name: string | null | undefined, t: Translator): string {
+	return agentToolText(name, "running", t) ?? t("agent.tool.using");
+}
 
 export function agentEmailHref(email: Pick<AgentEmailReference, "id" | "status" | "url">): string {
 	if (email.url?.startsWith("/") && !email.url.startsWith("//")) return email.url;
@@ -192,18 +214,40 @@ export function parseAgentToolContent(content: string): Record<string, unknown> 
 
 export function agentActionProposal(content: string): AgentActionProposal | null {
 	const value = parseAgentToolContent(content);
-	return value && (value.action === "move_email" || value.action === "move_emails" || value.action === "mark_email_read" || value.action === "discard_draft") && (value.status === "pending_approval" || value.status === "processing" || value.status === "approved") ? value as AgentActionProposal : null;
+	return value && (value.action === "move_email" || value.action === "move_emails" || value.action === "mark_email_read" || value.action === "discard_draft" || value.action === "edit_draft" || value.action === "mcp_call_tool" || isAgentChangeAction(String(value.action))) && (value.status === "pending_approval" || value.status === "processing" || value.status === "approved" || value.status === "denied" || value.status === "failed") ? value as AgentActionProposal : null;
 }
 
-export function agentToolLabel(name: string | null | undefined, state: AgentMessage["toolState"], content: string): { label: string; description: string } {
-	const fallback = (name ?? "Tool").replace(/_/g, " ");
-	const display = AGENT_TOOL_LABELS[name ?? ""];
-	if (!display) return { label: fallback.charAt(0).toUpperCase() + fallback.slice(1), description: "Used an email tool." };
-	if (state === "running") return { label: display.running, description: display.description };
+export function agentToolLabel(name: string | null | undefined, state: AgentMessage["toolState"], content: string, t: Translator, detail?: string): { label: string; description: string } {
+	const display = baseToolLabel(name, state, content, t);
+	if ((name === "get_template" || name === "read_file" || name === "propose_emails") && state !== "failed") {
+		const about = detail ?? agentToolDetail(name, parseAgentToolContent(content));
+		return { ...display, label: about ? `${display.label} — ${about}` : display.label };
+	}
+	if (!name?.startsWith("mcp_")) return display;
 	const result = parseAgentToolContent(content);
+	const label = result?.status === "pending_approval" ? t("agent.mcp.waiting") : result?.status === "denied" ? t("agent.mcp.declined") : state === "failed" || result?.status === "failed" ? t("agent.mcp.failed", { step: display.label }) : display.label;
+	const about = detail ?? mcpCallDetail(name, result);
+	return { ...display, label: about ? `${label} — ${about}` : label };
+}
+
+/** What a step was about, from its stored result: a template title, a file name or the number of emails. */
+function agentToolDetail(name: string, result: Record<string, unknown> | null): string | undefined {
+	if (name === "propose_emails") return Array.isArray(result?.items) ? String(result.items.length) : undefined;
+	const about = name === "get_template" ? result?.title : result?.file;
+	return typeof about === "string" ? about : undefined;
+}
+
+function baseToolLabel(name: string | null | undefined, state: AgentMessage["toolState"], content: string, t: Translator): { label: string; description: string } {
+	const fallback = (name ?? "Tool").replace(/_/g, " ");
+	const description = agentToolText(name, "description", t);
+	if (description === null) return { label: fallback.charAt(0).toUpperCase() + fallback.slice(1), description: t("agent.tool.fallbackDescription") };
+	if (state === "running") return { label: agentToolText(name, "running", t)!, description };
+	const result = parseAgentToolContent(content);
+	if (isAgentChangeAction(name ?? "") && result?.status === "pending_approval") return { label: t("agent.action.waiting"), description };
 	const emails = Array.isArray(result?.emails) ? result.emails.length : typeof result?.id === "string" || typeof result?.emailId === "string" ? 1 : null;
-	if ((name === "search_emails" || name === "list_emails") && emails !== null) return { label: `${name === "search_emails" ? "Searched" : "Listed"} ${emails} ${emails === 1 ? "email" : "emails"}`, description: display.description };
-	if (name === "get_thread" && emails !== null) return { label: `Read ${emails} ${emails === 1 ? "email" : "emails"} in thread`, description: display.description };
-	if ((name === "move_emails" || name === "move_email") && emails !== null) return { label: `${result?.status === "approved" ? "Moved" : "Prepared"} ${emails} ${emails === 1 ? "email" : "emails"}${result?.status === "approved" ? "" : " for review"}`, description: display.description };
-	return { label: display.completed, description: display.description };
+	if ((name === "search_emails" || name === "list_emails") && emails !== null) return { label: t(name === "search_emails" ? "agent.tool.searchedCount" : "agent.tool.listedCount", { count: emails }), description };
+	if (name === "get_thread" && emails !== null) return { label: t("agent.tool.threadCount", { count: emails }), description };
+	if ((name === "move_emails" || name === "move_email") && emails !== null) return { label: t(result?.status === "approved" ? "agent.tool.movedCount" : "agent.tool.preparedCount", { count: emails }), description };
+	if (result?.status === "confirmation_required") return { label: t("agent.calendarReview.title"), description };
+	return { label: agentToolText(name, "completed", t)!, description };
 }

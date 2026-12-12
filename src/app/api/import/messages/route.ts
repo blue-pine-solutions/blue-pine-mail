@@ -6,16 +6,18 @@ import { requireUser } from "@/lib/auth/cookies";
 import { getEnv } from "@/lib/cloudflare";
 import { RequestBodyTooLargeError } from "@/lib/http/errors";
 import { getImportMessageUserId } from "@/lib/import/destination";
+import { createFileImportJob } from "@/lib/import/jobs";
 import { importMessagesToMailbox } from "@/lib/import/service";
 import { getMailboxAccessLevel } from "@/lib/mailboxes/access";
-import { parseImportForm } from "./utils";
+import { resolveUploadedRequest } from "@/lib/uploads/direct";
+import { MAX_IMPORT_REQUEST_SIZE, parseImportForm } from "./utils";
 
 export async function POST(request: Request) {
 	const env = getEnv();
 	const user = await requireUser(env, request);
 	let input: Awaited<ReturnType<typeof parseImportForm>>;
 	try {
-		input = await parseImportForm(request);
+		input = await parseImportForm(await resolveUploadedRequest(env, request, user.id, MAX_IMPORT_REQUEST_SIZE));
 	} catch (error) {
 		const status = error instanceof RequestBodyTooLargeError ? 413 : 400;
 		return NextResponse.json({ error: "Invalid import upload" }, { status });
@@ -41,11 +43,27 @@ export async function POST(request: Request) {
 		}
 	}
 
-	const result = await importMessagesToMailbox(env, {
-		userId: getImportMessageUserId(input.destination, user.id, access.mailbox.userId),
+	if (!input.background) {
+		const result = await importMessagesToMailbox(env, {
+			userId: getImportMessageUserId(input.destination, user.id, access.mailbox.userId),
+			mailboxId: access.mailbox.id,
+			destination: input.destination,
+			messages: input.messages,
+		});
+		return NextResponse.json({ ...result, ...(input.truncated ? { truncated: input.truncated } : {}) });
+	}
+
+	const job = await createFileImportJob(env, {
+		userId: user.id,
 		mailboxId: access.mailbox.id,
-		destination: input.destination,
+		label: summarizeFilenames(input.filenames),
+		destination: input.destinationValue,
 		messages: input.messages,
 	});
-	return NextResponse.json(result);
+	return NextResponse.json({ job, ...(input.truncated ? { truncated: input.truncated } : {}) }, { status: 202 });
+}
+
+function summarizeFilenames(names: string[]): string {
+	const label = names.slice(0, 2).join(", ");
+	return (names.length > 2 ? `${label} +${names.length - 2}` : label).slice(0, 120) || "Uploaded files";
 }

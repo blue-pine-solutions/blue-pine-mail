@@ -1,7 +1,7 @@
 import { NextResponse } from "next/server";
-import { assertAdmin } from "@/lib/auth/admin";
+import { assertPrimaryAdmin } from "@/lib/auth/admin";
 import { requireUser } from "@/lib/auth/cookies";
-import { BrandingDisabledError, getBranding, updateBranding } from "@/lib/branding/service";
+import { getBranding, updateBranding } from "@/lib/branding/service";
 import { getEnv } from "@/lib/cloudflare";
 import { BRANDING_ICON_TYPES, isBrandingIcon, MAX_BRANDING_ICON_SIZE } from "./utils";
 
@@ -14,7 +14,7 @@ export async function GET() {
 export async function PUT(request: Request) {
 	const env = getEnv();
 	try {
-		assertAdmin(await requireUser(env, request));
+		assertPrimaryAdmin(await requireUser(env, request));
 	} catch {
 		return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 	}
@@ -36,8 +36,8 @@ export async function PUT(request: Request) {
 	try {
 		return NextResponse.json(await updateBranding(env, { appName, icon }));
 	} catch (error) {
-		if (error instanceof BrandingDisabledError) return NextResponse.json({ error: error.message }, { status: 403 });
 		const message = error instanceof Error ? error.message : "Unable to update branding";
-		return NextResponse.json({ error: message }, { status: 500 });
+		const status = /license is required/i.test(message) ? 403 : 500;
+		return NextResponse.json({ error: message }, { status });
 	}
 }

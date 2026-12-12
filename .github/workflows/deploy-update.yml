@@ -1,0 +1,98 @@
+name: Dashboard Update
+
+on:
+  workflow_dispatch:
+    inputs:
+      target:
+        description: Release tag or full commit SHA to install. Empty installs the latest release.
+        required: false
+        type: string
+
+permissions:
+  contents: read
+
+jobs:
+  update:
+    runs-on: ubuntu-latest
+    env:
+      UPDATE_SOURCE_REPOSITORY: ${{ vars.UPDATE_SOURCE_REPOSITORY || 'coworkinc/mailflare' }}
+
+    steps:
+      - name: Check update token
+        env:
+          UPDATE_TOKEN: ${{ secrets.MAILFLARE_UPDATE_TOKEN }}
+        run: |
+          if [ -z "${UPDATE_TOKEN}" ]; then
+            echo "::error::Add MAILFLARE_UPDATE_TOKEN as a repository Actions secret."
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+          token: ${{ secrets.MAILFLARE_UPDATE_TOKEN }}
+
+      - name: Replace repository with upstream source
+        env:
+          TARGET: ${{ inputs.target }}
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          git config user.name "mailflare-update"
+          git config user.email "mailflare-update@users.noreply.github.com"
+
+          upstream_url="https://github.com/${UPDATE_SOURCE_REPOSITORY}.git"
+          if git remote get-url upstream >/dev/null 2>&1; then
+            git remote set-url upstream "${upstream_url}"
+          else
+            git remote add upstream "${upstream_url}"
+          fi
+          git fetch --no-tags upstream
+
+          target="${TARGET}"
+          if [ -z "${target}" ]; then
+            target="$(gh api "repos/${UPDATE_SOURCE_REPOSITORY}/releases/latest" --jq .tag_name)"
+          fi
+          if [[ "${target}" =~ ^[0-9a-f]{40}$ ]]; then
+            # A commit must be part of the upstream default branch.
+            upstream_branch="$(git remote show upstream | sed -n 's/.*HEAD branch: //p')"
+            git merge-base --is-ancestor "${target}" "upstream/${upstream_branch}" || { echo "::error::${target} is not on the upstream default branch."; exit 1; }
+            upstream_ref="${target}"
+          elif [[ "${target}" =~ ^[A-Za-z0-9][A-Za-z0-9._-]*$ ]]; then
+            # Otherwise it must be a tag with a published release.
+            gh api "repos/${UPDATE_SOURCE_REPOSITORY}/releases/tags/${target}" --silent || { echo "::error::${target} is not a release of ${UPDATE_SOURCE_REPOSITORY}."; exit 1; }
+            git fetch --no-tags upstream "refs/tags/${target}"
+            upstream_ref="$(git rev-parse "FETCH_HEAD^{commit}")"
+          else
+            echo "::error::Invalid update target."
+            exit 1
+          fi
+          echo "Replacing ${GITHUB_REF_NAME} with ${target} (${upstream_ref})."
+
+          # Keep the installation repository's commit history while replacing
+          # its complete tracked tree with the target upstream tree.
+          # The config file is the installation's own (which plugins are built, and at which release); upstream's copy is
+          # only a starting point, so the replacement would overwrite it. Keep the installation's copy across the update.
+          if git cat-file -e "HEAD:mailflare.config.json" 2>/dev/null; then
+            git show "HEAD:mailflare.config.json" > "${RUNNER_TEMP}/mailflare.config.json"
+          fi
+          git read-tree --reset -u "${upstream_ref}"
+          if [ -f "${RUNNER_TEMP}/mailflare.config.json" ]; then
+            cp "${RUNNER_TEMP}/mailflare.config.json" mailflare.config.json
+            git add mailflare.config.json
+          fi
+          if git diff --cached --quiet; then
+            echo "Repository is already up to date."
+            exit 0
+          fi
+          git commit -m "Update Mailflare from ${UPDATE_SOURCE_REPOSITORY}@${target}"
+
+      - name: Push update
+        run: |
+          set -euo pipefail
+          if [ -z "$(git log "origin/${GITHUB_REF_NAME}..HEAD" --oneline)" ]; then
+            echo "Repository is already up to date."
+            exit 0
+          fi
+          git push origin "HEAD:${GITHUB_REF_NAME}"

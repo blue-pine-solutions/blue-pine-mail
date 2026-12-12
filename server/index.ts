@@ -3,43 +3,48 @@ import { join, resolve } from "node:path";
 import { parse } from "node:url";
 import next from "next";
 import { WebSocketServer } from "ws";
-import { getUserFromSession } from "@/lib/auth/session";
-import { DISTRIBUTION } from "@/lib/distribution/identity";
+import { getUserAndSessionId } from "@/lib/auth/session";
 import { getSessionTokenFromRequest } from "@/lib/realtime/utils";
 import { processInboundMessage } from "@/lib/email/inbound";
 import { processAgentDraftJob } from "@/lib/agent/jobs/utils";
 import { processOutboundQueue, type OutboundQueueMessage } from "@/lib/email/send";
 import { processWebhookRetry, type WebhookRetryMessage } from "@/lib/email/webhooks";
-import { isInboundQueueMessage, isWebhookRetryMessage } from "../worker-utils";
+import { processImportJob } from "@/lib/import/jobs";
+import { handleDavRequest, isDavPath } from "@/lib/dav/handler";
+import { guardMtaStsHost, hostnameOf, isMtaStsHost } from "@/lib/deliverability/mta-sts";
+import { applyPendingMigrations } from "@/lib/migrations/service";
+import { processPluginJob } from "@/lib/plugins/host";
+import { applyPluginMigrations } from "@/lib/plugins/migrations";
+import { isImportJobMessage, isInboundQueueMessage, isPluginJobMessage, isWebhookRetryMessage } from "../worker-utils";
 import { createNodeRuntime } from "./runtime/env";
-import { loadTlsMaterial, readImapConfig, startImapListener } from "./runtime/imap";
+import { resolveMaxHeaderSize } from "./runtime/http-options";
+import { isRealtimeOriginAllowed } from "./runtime/realtime-origin";
+import { serveFetch } from "./runtime/fetch-adapter";
+import { installPublicFetch } from "./runtime/public-fetch";
 import { applyMigrations } from "./runtime/migrate";
 import { startScheduler } from "./runtime/scheduler";
 import { startSmtpListener } from "./runtime/smtp";
-import { loadSubmissionTlsMaterial, readSubmissionConfig, startSubmissionListener, type SubmissionListener } from "./runtime/smtp-submission";
 
 /**
  * The self-hosted entrypoint: one Node process serving the Next app, the
- * realtime WebSocket, the inbound SMTP listener, the IMAP listener, the
- * authenticated SMTP submission listener (opt-in), the job
- * queues and the backup schedule, the same jobs worker.ts spreads across
- * Cloudflare products (IMAP has no Workers counterpart).
+ * realtime WebSocket, the SMTP listener, the job queues and the backup
+ * schedule, the same jobs worker.ts spreads across Cloudflare products.
  */
 async function main() {
-	// IMAP is opt-in (IMAP_PORT); when enabled, unusable TLS material stops startup here.
-	const imapConfig = readImapConfig();
-	const imapTls = imapConfig ? loadTlsMaterial(imapConfig) : null;
-	// SMTP submission is opt-in too (SMTP_SUBMISSION_PORT), and is validated just as early.
-	const submissionConfig = readSubmissionConfig();
-	const submissionTls = submissionConfig ? loadSubmissionTlsMaterial(submissionConfig) : null;
 	const port = Number(process.env.PORT ?? 3000);
 	const host = process.env.HOST ?? "0.0.0.0";
 	const dev = process.env.NODE_ENV !== "production";
+	installPublicFetch();
 	const runtime = createNodeRuntime();
 	const { env } = runtime;
 	globalThis.__mailflareNodeEnv = env;
 
-	const migrated = await applyMigrations(runtime.database, resolve(process.env.MIGRATIONS_DIR ?? join(process.cwd(), "drizzle", "migrations")));
+	const migrated = runtime.database
+		? [
+			...(await applyMigrations(runtime.database, resolve(process.env.MIGRATIONS_DIR ?? join(process.cwd(), "drizzle", "migrations")))),
+			...(await applyPluginMigrations(env.DB, "sqlite")),
+		]
+		: (await applyPendingMigrations(env.DB)).applied;
 	if (migrated.length) console.log(`Applied ${migrated.length} migration(s): ${migrated.join(", ")}`);
 
 	runtime.inboundQueue.setConsumer(async (body) => {
@@ -47,6 +52,8 @@ async function main() {
 	});
 	runtime.outboundQueue.setConsumer(async (body) => {
 		if (isWebhookRetryMessage(body)) await processWebhookRetry(env, body as WebhookRetryMessage);
+		else if (isImportJobMessage(body)) await processImportJob(env, body);
+		else if (isPluginJobMessage(body)) await processPluginJob(env, body);
 		else await processOutboundQueue(env, body as OutboundQueueMessage);
 	});
 	runtime.agentQueue.setConsumer(async (body) => {
@@ -57,12 +64,47 @@ async function main() {
 	const handle = app.getRequestHandler();
 	await app.prepare();
 
-	const server = createServer((request, response) => {
-		void handle(request, response, parse(request.url ?? "/", true));
+	// Set TRUST_PROXY=1 when a reverse proxy terminates in front of this
+	// process; the client IP it appended to x-forwarded-for is then trusted.
+	// Direct exposure must leave it unset so only the socket IP is trusted.
+	const trustProxy = ["1", "true", "yes"].includes((process.env.TRUST_PROXY ?? "").toLowerCase());
+
+	const server = createServer({ maxHeaderSize: resolveMaxHeaderSize(process.env.MAX_HTTP_HEADER_SIZE) }, (request, response) => {
+		// An mta-sts.<domain> host serves the policy file and nothing else of the app.
+		const blocked = guardMtaStsHost({ hostname: hostnameOf(request.headers.host ?? ""), pathname: parse(request.url ?? "/").pathname ?? "/", method: request.method ?? "GET" });
+		if (blocked) {
+			void blocked.text().then((body) => {
+				response.writeHead(blocked.status, Object.fromEntries(blocked.headers));
+				response.end(request.method === "HEAD" ? undefined : body);
+			});
+			return;
+		}
+		// The only client IP that cannot be forged is the socket's. Next sees
+		// re-serialized headers, so stamp the resolved IP into a private header
+		// after removing every client-supplied forwarding header — otherwise a
+		// direct attacker could rotate them to dodge the login rate limiter.
+		const forwarded = request.headers["x-forwarded-for"];
+		const hops = (Array.isArray(forwarded) ? forwarded.at(-1) : forwarded)
+			?.split(",")
+			.map((hop) => hop.trim())
+			.filter(Boolean) ?? [];
+		const clientIp = (trustProxy ? hops.at(-1) : undefined) ?? request.socket.remoteAddress;
+		delete request.headers["cf-connecting-ip"];
+		delete request.headers["x-forwarded-for"];
+		delete request.headers["x-mailflare-client-ip"];
+		if (clientIp) request.headers["x-mailflare-client-ip"] = clientIp;
+		const parsedUrl = parse(request.url ?? "/", true);
+		// CalDAV/CardDAV: PROPFIND and REPORT cannot be Next route handlers, so they are served before Next.
+		if (isDavPath(parsedUrl.pathname ?? "")) return void serveFetch(handleDavRequest, request, response, env);
+		void handle(request, response, parsedUrl);
 	});
 
 	const wss = new WebSocketServer({ noServer: true });
 	server.on("upgrade", (request, socket, head) => {
+		if (isMtaStsHost(hostnameOf(request.headers.host ?? ""))) {
+			socket.destroy();
+			return;
+		}
 		const { pathname } = parse(request.url ?? "/");
 		if (pathname !== "/api/realtime") {
 			// Next's own dev-mode HMR socket, or anything else, is not ours.
@@ -70,20 +112,30 @@ async function main() {
 			else socket.destroy();
 			return;
 		}
+		if (!isRealtimeOriginAllowed(request.headers, { appUrl: env.APP_URL, trustProxy })) {
+			socket.write("HTTP/1.1 403 Forbidden\r\n\r\n");
+			socket.destroy();
+			return;
+		}
 		const cookie = request.headers.cookie ?? "";
 		const token = getSessionTokenFromRequest(new Request("http://localhost/", { headers: { cookie } }));
-		void getUserFromSession(env, token).then((user) => {
-			if (!user || user.disabled) {
+		void getUserAndSessionId(env, token).then((auth) => {
+			if (!auth || auth.user.disabled || auth.user.deletedAt) {
 				socket.write("HTTP/1.1 401 Unauthorized\r\n\r\n");
 				socket.destroy();
 				return;
 			}
-			wss.handleUpgrade(request, socket, head, (ws) => runtime.realtime.attach(user.id, ws));
+			wss.handleUpgrade(request, socket, head, (ws) => runtime.realtime.attach(auth.user.id, ws, auth.sessionId));
+		}).catch((error) => {
+			// A failed session lookup must not leave the socket hanging.
+			console.error("Realtime session lookup failed", error);
+			socket.write("HTTP/1.1 500 Internal Server Error\r\n\r\n");
+			socket.destroy();
 		});
 	});
 
 	server.listen(port, host, () => {
-		console.log(`${DISTRIBUTION.name} listening on http://${host}:${port} (data in ${runtime.dataDir})`);
+		console.log(`Mailflare listening on http://${host}:${port} (data in ${runtime.dataDir})`);
 	});
 
 	const smtpPort = Number(process.env.SMTP_INBOUND_PORT ?? 25);
@@ -96,22 +148,9 @@ async function main() {
 			tls: process.env.SMTP_TLS_KEY && process.env.SMTP_TLS_CERT ? { keyPath: process.env.SMTP_TLS_KEY, certPath: process.env.SMTP_TLS_CERT } : null,
 		});
 	}
-	const imap = imapConfig && imapTls ? await startImapListener(env, imapConfig, imapTls) : null;
-	if (imap) process.on("SIGHUP", () => imap.reloadCertificates());
-	// A submission listener that cannot bind is reported; inbound SMTP, IMAP and the app keep running.
-	let submission: SubmissionListener | null = null;
-	if (submissionConfig && submissionTls) {
-		submission = await startSubmissionListener(env, submissionConfig, submissionTls).catch((error: Error) => {
-			console.error(`SMTP submission listener failed to start on ${submissionConfig.host}:${submissionConfig.port}: ${error.message}`);
-			return null;
-		});
-	}
-	if (submission) process.on("SIGHUP", () => submission.reloadCertificates());
 	const stopScheduler = startScheduler(env);
 
 	const shutdown = () => {
-		void imap?.close();
-		void submission?.close();
 		stopScheduler();
 		runtime.inboundQueue.stop();
 		runtime.outboundQueue.stop();
@@ -124,6 +163,6 @@ async function main() {
 }
 
 main().catch((error) => {
-	console.error(`${DISTRIBUTION.name} failed to start`, error);
+	console.error("Mailflare failed to start", error);
 	process.exit(1);
 });

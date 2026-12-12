@@ -1,21 +1,26 @@
-import { eq } from "drizzle-orm";
+import { isNodeRuntime } from "@/lib/runtime";
+import { and, eq, isNotNull } from "drizzle-orm";
 import { getDb } from "@/db";
-import { messageAttachments, messages, outboundJobs } from "@/db/schema";
+import { conversationNotes, mailboxes, messages, outboundJobs } from "@/db/schema";
 import { newId } from "@/lib/ids";
 import { buildSnippet } from "@/lib/email/parse";
 import { dispatchWebhooks } from "@/lib/email/webhooks";
-import { upsertContactFromAddress } from "@/lib/contacts/service";
+import { upsertContactsFromAddresses } from "@/lib/contacts/service";
 import { getAuthorizedSenderAddress } from "@/lib/email/sender";
-import { getEmailAddressList, joinEmailAddressList, parseEmailAddressParts, splitEmailAddressList } from "@/lib/email/address";
+import { getEmailAddress, getEmailAddressList, joinEmailAddressList, splitEmailAddressList } from "@/lib/email/address";
 import { formatMessageIdHeader, normalizeMessageId, parseMessageIdList } from "@/lib/email/threading";
 import { createAuditLog } from "@/lib/mailboxes/audit";
-import { loadMessageAttachmentContents, storeMessageAttachments, validateAttachments } from "@/lib/email/attachments";
+import { hydrateOutboundAttachmentContents, loadMessageAttachmentRefs, storeMessageAttachments, validateAttachments } from "@/lib/email/attachments";
 import type { AttachmentContent } from "@/lib/email/attachment-types";
 import { getOutboundAttachmentMaxMb } from "@/lib/email/attachment-policy";
-import { prepareCloudflareAttachments } from "@/lib/email/cloud-attachment-utils";
-import { storeSentCanonicalMessage } from "@/lib/email/canonical-message";
-import { SendError, classifyTransportError, safeErrorText, toSendError } from "@/lib/email/send-result-utils";
-import type { FailedAttemptPolicy, PostAcceptanceIssue, SendOptions, SendOutcome } from "@/lib/email/send-result-types";
+import { getOutboundProviderConfig, sendThroughProvider } from "@/lib/email/outbound-provider";
+import { prepareOutboundAttachments } from "@/lib/email/cloud-attachment-utils";
+import { emitAfterDeliver, transformOutgoingHtml } from "@/lib/plugins/host";
+import { sendPluginOptions, type SendPluginOptions } from "@/lib/plugins/send-options";
+import { setFollowUp } from "@/lib/follow-ups/service";
+import { getComposePreferences } from "@/lib/compose/preferences";
+import { getMailboxDomainAddresses } from "@/lib/mailboxes/domain-addresses";
+import { assertNoSuppressedRecipients, dropSuppressedRecipients } from "@/lib/deliverability/suppression";
 
 export type SendEmailInput = {
 	userId: string;
@@ -24,8 +29,6 @@ export type SendEmailInput = {
 	to: string | string[];
 	cc?: string | string[];
 	bcc?: string | string[];
-	/** One Reply-To address, optionally with a display name (the transports take one). */
-	replyTo?: string | null;
 	subject: string;
 	html?: string;
 	text?: string;
@@ -38,12 +41,25 @@ export type SendEmailInput = {
 	threadId?: string | null;
 	mailboxId: string;
 	attachments?: AttachmentContent[];
+	/** The sender's interface language, for text Mailflare adds to the message (such as the large-file note). */
+	locale?: string;
 	/** Future delivery time. Values at or before the current time send immediately. */
 	scheduledAt?: string | Date;
+	/** Hold the send for the user's undo window (via the scheduled queue) so they can cancel it. */
+	undoSend?: boolean;
+	/** Older form of `pluginOptions.tracking.trackOpens`. */
+	trackOpens?: boolean;
+	/** Options per plugin id; plugins may change only the delivered HTML, never the stored Sent copy. */
+	pluginOptions?: SendPluginOptions;
+	/** Bring the thread back to the inbox after this many days unless a reply arrives. */
+	followUpDays?: number;
 	publicOrigin?: string;
+	/** An automatic reply: its recipient is whoever wrote in, so it earns no "previously emailed" trust. */
+	automatic?: boolean;
 };
 
-export const MAX_RECIPIENTS = 50;
+/** How long a send started from the composer waits before it is delivered. */
+const MAX_RECIPIENTS = 50;
 const MAX_QUEUE_DELAY_SECONDS = 24 * 60 * 60;
 
 type PreparedDelivery = {
@@ -59,8 +75,6 @@ type PreparedDelivery = {
 	attachments: AttachmentContent[];
 };
 
-type PreparedContent = Awaited<ReturnType<typeof prepareCloudflareAttachments>>;
-
 function toRecipientList(value: string | string[] | undefined): string[] {
 	const entries = Array.isArray(value) ? value : splitEmailAddressList(value);
 	const seen = new Set<string>();
@@ -74,90 +88,27 @@ function toRecipientList(value: string | string[] | undefined): string[] {
 	return result;
 }
 
-const invalid = (reason: string, message: string) => new SendError("invalid_message", reason, message);
-
-/** One Reply-To mailbox, or nothing. Header-breaking characters are refused, not cleaned. */
-function normalizeReplyTo(value: string | null | undefined): string | undefined {
-	const trimmed = value?.trim();
-	if (!trimmed) return undefined;
-	const entries = splitEmailAddressList(trimmed);
-	const address = entries.length === 1 ? parseEmailAddressParts(entries[0]).address : "";
-	if (/[\r\n]/.test(trimmed) || !/^[^\s@<>",;]+@[^\s@<>",;]+$/.test(address)) {
-		throw invalid("reply_to_invalid", "Reply-To must be a single valid address");
-	}
-	return entries[0];
-}
-
-/**
- * Send a message for a user, returning only its id. The contract existing callers rely
- * on: it resolves once the transport accepted the message (or it was scheduled) and
- * throws a `SendError` otherwise. A local failure after the transport accepted the
- * message is recorded and logged, never thrown, because the message is already on its way.
- */
 export async function sendEmail(
 	env: CloudflareEnv,
 	input: SendEmailInput,
-	options: SendOptions = {},
-): Promise<{ messageId: string; scheduled?: boolean }> {
-	const outcome = await sendEmailWithOutcome(env, input, options);
-	return outcome.status === "scheduled" ? { messageId: outcome.messageId, scheduled: true } : { messageId: outcome.messageId };
-}
-
-/**
- * The send transaction, in order:
- *
- * 1. Sender authorization and validation. Nothing is written but contacts.
- * 2. Message row (`queued`), attachment objects and rows, `outbound_jobs` row (`queued`).
- * 3. Transport preparation (large attachments become links), then `env.EMAIL.send`.
- * 4. **Delivery boundary:** `env.EMAIL.send` resolved, so the transport has the message.
- * 5. Job `sent`, canonical copy, row `sent`, webhooks, audit log: each best effort.
- *
- * Steps 1–3 throw a classified `SendError`. Its `delivery` says how far the transport got:
- * `not_attempted` and `rejected` are free of duplicate risk; `unknown` (the transport call
- * failed without a definitive answer) is not. Nothing after step 4 throws: failures are
- * returned in `degraded`, logged with the ids needed to reconcile, and noted on the job
- * row. There is no atomicity between the provider and the database, and none is faked.
- */
-export async function sendEmailWithOutcome(
-	env: CloudflareEnv,
-	input: SendEmailInput,
-	options: SendOptions = {},
-): Promise<SendOutcome> {
-	const policy: FailedAttemptPolicy = options.failedAttempt ?? "retain";
+): Promise<{ messageId: string; scheduled?: boolean; undoSeconds?: number; undoRemainingMs?: number; scheduledAt?: string }> {
 	const db = getDb(env);
-	let sender: Awaited<ReturnType<typeof getAuthorizedSenderAddress>>;
-	try {
-		sender = await getAuthorizedSenderAddress(env, input);
-	} catch (error) {
-		throw toSendError(error, "authorization_unavailable");
-	}
+	const sender = await getAuthorizedSenderAddress(env, input);
 	const attachments = input.attachments ?? [];
-	try {
-		validateAttachments(attachments);
-	} catch (error) {
-		throw invalid("attachments_invalid", error instanceof Error ? error.message : "Invalid attachments");
-	}
-	let maxAttachmentMb: number;
-	try {
-		maxAttachmentMb = await getOutboundAttachmentMaxMb(env);
-	} catch (error) {
-		throw toSendError(error);
-	}
-	const maxAttachmentBytes = maxAttachmentMb * 1_000_000;
-	if (attachments.some((attachment) => attachment.content.byteLength > maxAttachmentBytes) ||
-		attachments.reduce((total, attachment) => total + attachment.content.byteLength, 0) > maxAttachmentBytes) {
-		throw invalid("attachments_too_large", `Attachments exceed the administrator's ${maxAttachmentMb} MB outgoing limit`);
-	}
-	if (input.subject.length > 998) throw invalid("subject_too_long", "Subject exceeds Cloudflare's 998-character limit");
+	const maxAttachmentMb = await getOutboundAttachmentMaxMb(env);
+	validateAttachments(attachments, maxAttachmentMb);
+	if (input.subject.length > 998) throw new Error("Subject exceeds Cloudflare's 998-character limit");
 
 	const to = toRecipientList(input.to);
 	const cc = toRecipientList(input.cc);
 	const bcc = toRecipientList(input.bcc);
-	if (to.length === 0) throw invalid("no_recipients", "At least one recipient is required");
+	if (to.length === 0) throw new Error("At least one recipient is required");
 	if (to.length + cc.length + bcc.length > MAX_RECIPIENTS) {
-		throw invalid("too_many_recipients", `A message can have at most ${MAX_RECIPIENTS} recipients`);
+		throw new Error(`A message can have at most ${MAX_RECIPIENTS} recipients`);
 	}
-	const replyTo = normalizeReplyTo(input.replyTo);
+	// Before anything is stored: a refused send leaves no draft, contact or job behind.
+	await assertNoSuppressedRecipients(env, sender.fromAddr, [...to, ...cc, ...bcc]);
+	if (!input.automatic) await upsertContactsFromAddresses(env, input.userId, [...to, ...cc, ...bcc], "outbound");
 
 	const inReplyTo = normalizeMessageId(input.inReplyTo);
 	const references = Array.isArray(input.references)
@@ -167,66 +118,71 @@ export async function sendEmailWithOutcome(
 	if (inReplyTo) headers["In-Reply-To"] = `<${inReplyTo}>`;
 	if (references.length > 0) headers.References = formatMessageIdHeader(references);
 	if (new TextEncoder().encode(Object.entries(headers).map(([name, value]) => `${name}: ${value}\r\n`).join("")).byteLength > 16 * 1024) {
-		throw invalid("headers_too_large", "Headers exceed Cloudflare's 16 KB limit");
-	}
-
-	const requestedSchedule = input.scheduledAt ? new Date(input.scheduledAt) : null;
-	const scheduledAt = requestedSchedule && requestedSchedule.getTime() > Date.now()
-		? requestedSchedule
-		: null;
-	// A discarded attempt has no row to retry later from, so it can only send now.
-	if (scheduledAt && policy === "discard") {
-		throw invalid("schedule_not_supported", "Scheduled delivery cannot discard failed attempts");
-	}
-
-	// Contacts are recorded only for a message that passed validation.
-	try {
-		for (const address of [...to, ...cc, ...bcc]) {
-			await upsertContactFromAddress(env, { userId: input.userId, address, source: "outbound" });
-		}
-	} catch (error) {
-		throw toSendError(error);
+		throw new Error("Headers exceed Cloudflare's 16 KB limit");
 	}
 
 	const messageId = newId("msg");
+	const requestedSchedule = input.scheduledAt ? new Date(input.scheduledAt) : null;
+	const userScheduledAt = requestedSchedule && requestedSchedule.getTime() > Date.now()
+		? requestedSchedule
+		: null;
+	// An explicit schedule wins; otherwise an undoable send waits out the user's undo window.
+	const undoSeconds = !userScheduledAt && input.undoSend ? (await getComposePreferences(env, input.userId)).undoSendSeconds : 0;
+	const scheduledAt = userScheduledAt ?? (undoSeconds > 0 ? new Date(Date.now() + undoSeconds * 1000) : null);
 	const snippet = buildSnippet(input.text ?? null, input.html ?? null);
 	const toAddr = joinEmailAddressList(to);
 
+	await db.insert(messages).values({
+		id: messageId,
+		userId: input.userId,
+		mailboxId: sender.mailboxId,
+		direction: "outbound",
+		fromAddr: sender.fromAddr,
+		toAddr,
+		ccAddr: cc.length ? joinEmailAddressList(cc) : null,
+		bccAddr: bcc.length ? joinEmailAddressList(bcc) : null,
+		subject: input.subject,
+		snippet,
+		textBody: input.text ?? null,
+		htmlBody: input.html ?? null,
+		status: "queued",
+		read: true,
+		threadId: input.threadId ?? null,
+		inReplyTo,
+		references: references.length ? references.join(" ") : null,
+	});
 	try {
-		await db.insert(messages).values({
-			id: messageId,
-			userId: input.userId,
-			mailboxId: sender.mailboxId,
-			direction: "outbound",
-			fromAddr: sender.fromAddr,
-			toAddr,
-			ccAddr: cc.length ? joinEmailAddressList(cc) : null,
-			bccAddr: bcc.length ? joinEmailAddressList(bcc) : null,
-			subject: input.subject,
-			snippet,
-			textBody: input.text ?? null,
-			htmlBody: input.html ?? null,
-			status: "queued",
-			threadId: input.threadId ?? null,
-			inReplyTo,
-			references: references.length ? references.join(" ") : null,
+		const stored = await storeMessageAttachments(env, messageId, attachments, { validate: false });
+		stored.forEach((attachment, index) => {
+			attachments[index].storageId = attachment.id;
+			attachments[index].r2Key = attachment.r2Key;
+			attachments[index].size = attachment.size;
 		});
 	} catch (error) {
-		throw toSendError(error);
-	}
-	try {
-		const stored = await storeMessageAttachments(env, messageId, attachments);
-		stored.forEach((attachment, index) => { attachments[index].storageId = attachment.id; });
-	} catch (error) {
-		// storeMessageAttachments removed its objects; the row (and any attachment rows,
-		// by cascade) goes too, whatever the policy, as it always has.
-		await db.delete(messages).where(eq(messages.id, messageId)).catch(() => undefined);
-		throw toSendError(error);
+		await db.delete(messages).where(eq(messages.id, messageId));
+		throw error;
 	}
 
 	const jobId = newId("job");
+	await db.insert(outboundJobs).values({
+		id: jobId,
+		userId: input.userId,
+		messageId,
+		status: "queued",
+		payload: JSON.stringify({
+			...input,
+			from: sender.fromAddr,
+			to,
+			cc,
+			bcc,
+			mailboxId: sender.mailboxId,
+			attachments: attachments.map(({ content: _content, ...attachment }) => attachment),
+		}),
+		scheduledAt,
+	});
+
 	const delivery: PreparedDelivery = {
-		input: { ...input, replyTo, attachments: undefined },
+		input: { ...input, attachments: undefined },
 		messageId,
 		jobId,
 		from: sender.fromAddr,
@@ -237,269 +193,168 @@ export async function sendEmailWithOutcome(
 		headers,
 		attachments,
 	};
-	try {
-		await db.insert(outboundJobs).values({
-			id: jobId,
-			userId: input.userId,
+	if (scheduledAt) {
+		await enqueueScheduledDelivery(env, delivery, scheduledAt);
+		if (userScheduledAt) {
+			return { messageId, scheduled: true, scheduledAt: scheduledAt.toISOString() };
+		}
+		// Send the window as a duration: client and server clocks need not agree.
+		return {
 			messageId,
-			status: "queued",
-			payload: JSON.stringify({
-				...input,
-				replyTo,
-				from: sender.fromAddr,
+			scheduled: true,
+			undoSeconds,
+			undoRemainingMs: Math.max(0, scheduledAt.getTime() - Date.now()),
+		};
+	}
+
+	await deliverEmail(env, delivery);
+	return { messageId };
+}
+
+async function deliverEmail(env: CloudflareEnv, delivery: PreparedDelivery): Promise<void> {
+	const { input, messageId, jobId, from, mailboxId, headers, attachments } = delivery;
+	const db = getDb(env);
+	let { to, cc, bcc } = delivery;
+	let accepted = false;
+	try {
+		// The sender address was validated at queue time; recheck that the mailbox
+		// still owns it before delivery so a disabled or deleted alias — or a
+		// use-all-domains change — cannot still send from it.
+		const [mailbox] = await db
+			.select({
+				id: mailboxes.id,
+				domainId: mailboxes.domainId,
+				localPart: mailboxes.localPart,
+				useAllDomains: mailboxes.useAllDomains,
+				disabled: mailboxes.disabled,
+			})
+			.from(mailboxes)
+			.where(eq(mailboxes.id, mailboxId))
+			.limit(1);
+		const fromAddress = getEmailAddress(from).toLowerCase();
+		if (!mailbox || mailbox.disabled || !(await getMailboxDomainAddresses(db, mailbox)).includes(fromAddress)) {
+			throw new Error("The sender address is no longer available for this mailbox");
+		}
+		// Nor may someone who was disabled or lost access to the mailbox since queueing it.
+		await getAuthorizedSenderAddress(env, { userId: input.userId, mailboxId, from });
+		// Queued sends can outlive the check in sendEmail: an address may have bounced since.
+		const kept = await dropSuppressedRecipients(env, from, { to, cc, bcc });
+		if (kept.dropped.length) {
+			({ to, cc, bcc } = kept);
+			await createAuditLog(env, {
+				actorUserId: input.userId,
+				mailboxId,
+				messageId,
+				action: "email.suppressed_recipients_dropped",
+				metadata: { dropped: kept.dropped.join(", ") },
+			});
+			if (to.length === 0) throw new Error("All recipients are on the suppression list");
+		}
+		const toAddr = joinEmailAddressList(to);
+		const provider = await getOutboundProviderConfig(env, from);
+		// Files past the provider and Gmail-safe encoded budget go out as download cards; the admin's
+		// outgoing limit still applies. Only files that can still be attached are read into memory.
+		const hydrated = await hydrateOutboundAttachmentContents(env, attachments);
+		const prepared = await prepareOutboundAttachments(env, provider.provider, hydrated, {
+			subject: input.subject,
+			html: input.html,
+			text: input.text,
+			headers,
+			publicOrigin: input.publicOrigin,
+			locale: input.locale,
+		});
+		if (prepared.text !== input.text || prepared.html !== input.html) {
+			await db.update(messages).set({ textBody: prepared.text ?? null, htmlBody: prepared.html ?? null }).where(eq(messages.id, messageId));
+		}
+		const html = await transformOutgoingHtml(env, {
+			messageId,
+			from,
+			to: toAddr,
+			subject: input.subject,
+			html: prepared.html,
+			// The self-hosted server takes the host from whatever the client sent.
+			publicOrigin: isNodeRuntime(env) ? undefined : input.publicOrigin,
+			options: sendPluginOptions(input),
+		});
+		const response = await sendThroughProvider(
+			env,
+			provider,
+			{
+				from,
 				to,
 				cc,
 				bcc,
-				mailboxId: sender.mailboxId,
-				attachments: attachments.map(({ content: _content, ...attachment }) => attachment),
-			}),
-			scheduledAt,
-		});
-		if (scheduledAt) {
-			await enqueueScheduledDelivery(env, delivery, scheduledAt);
-			return { status: "scheduled", messageId };
-		}
-	} catch (error) {
-		throw await failAttempt(env, delivery, toSendError(error), policy);
-	}
-
-	return deliverEmail(env, delivery, policy);
-}
-
-async function deliverEmail(env: CloudflareEnv, delivery: PreparedDelivery, policy: FailedAttemptPolicy): Promise<SendOutcome> {
-	const { input, messageId, from, to, cc, bcc, headers, attachments } = delivery;
-	const db = getDb(env);
-	const replyTo = input.replyTo ?? undefined;
-	let prepared: PreparedContent;
-	let providerMessageId: string;
-	try {
-		try {
-			prepared = await prepareCloudflareAttachments(env, attachments, {
 				subject: input.subject,
-				html: input.html,
-				text: input.text,
 				headers,
-				publicOrigin: input.publicOrigin,
-			});
-			if (prepared.text !== input.text || prepared.html !== input.html) {
-				await db.update(messages).set({ textBody: prepared.text ?? null, htmlBody: prepared.html ?? null }).where(eq(messages.id, messageId));
-			}
-		} catch (error) {
-			throw toSendError(error);
-		}
-		try {
-			const response = await env.EMAIL.send({
-				from,
-				to,
-				...(cc.length ? { cc } : {}),
-				...(bcc.length ? { bcc } : {}),
-				...(replyTo ? { replyTo } : {}),
-				subject: input.subject,
-				headers: Object.keys(headers).length ? headers : undefined,
-				html: prepared.html,
+				html,
 				text: prepared.text,
-				attachments: prepared.attachments.map((attachment) =>
-					attachment.disposition === "inline" && attachment.contentId
-						? {
-								filename: attachment.filename,
-								type: attachment.type,
-								content: attachment.content,
-								disposition: "inline" as const,
-								contentId: attachment.contentId,
-							}
-						: {
-								filename: attachment.filename,
-								type: attachment.type,
-								content: attachment.content,
-								disposition: "attachment" as const,
-							},
-				),
-			});
-			providerMessageId = response.messageId;
-		} catch (error) {
-			throw classifyTransportError(error);
-		}
-	} catch (error) {
-		throw await failAttempt(env, delivery, toSendError(error), policy);
-	}
+				attachments: prepared.attachments.map((attachment) => ({
+					filename: attachment.filename,
+					type: attachment.type,
+					content: attachment.content!,
+					disposition: attachment.disposition === "inline" && attachment.contentId ? "inline" : "attachment",
+					contentId: attachment.contentId,
+				})),
+			},
+			jobId,
+		);
+		accepted = true;
 
-	// Delivery boundary: the transport has the message. Nothing below may throw or mark the
-	// send failed, or a caller could retry and deliver it twice.
-	try {
-		return await recordAcceptedDelivery(env, delivery, prepared, providerMessageId);
-	} catch (error) {
-		log(`send.post-acceptance internal failure message=${messageId} job=${delivery.jobId}`, safeErrorText(error));
-		return { status: "accepted", messageId, providerMessageId, degraded: ["internal"] };
-	}
-}
-
-/** Logging around the delivery boundary must never itself throw. */
-function log(...args: unknown[]): void {
-	try {
-		console.error(...args);
-	} catch {
-		// Nothing left to report to.
-	}
-}
-
-async function recordAcceptedDelivery(
-	env: CloudflareEnv,
-	delivery: PreparedDelivery,
-	prepared: PreparedContent,
-	providerMessageId: string,
-): Promise<SendOutcome> {
-	const { input, messageId, jobId, from, mailboxId, to, cc, bcc, headers } = delivery;
-	const db = getDb(env);
-	const degraded: PostAcceptanceIssue[] = [];
-	const step = async (issue: PostAcceptanceIssue, run: () => Promise<unknown>) => {
-		try {
-			await run();
-		} catch (error) {
-			degraded.push(issue);
-			log(`send.post-acceptance ${issue} failed message=${messageId} job=${jobId}`, safeErrorText(error));
-		}
-	};
-	const toAddr = joinEmailAddressList(to);
-
-	// The job row is the attempt's durable record and a scheduled send's only guard
-	// against a redelivered queue message, so the acceptance is recorded there first.
-	await step("job_state", () =>
-		db.update(outboundJobs).set({ status: "sent", error: null, updatedAt: new Date() }).where(eq(outboundJobs.id, jobId)),
-	);
-
-	// The canonical copy is built from exactly what the transport accepted, under the
-	// Message-ID it assigned; a queued or failed send never gets one.
-	let canonicalKey: string | null = null;
-	await step("canonical_copy", async () => {
-		canonicalKey = await storeSentCanonicalMessage(env, {
-			rowId: messageId,
-			from,
-			to,
-			cc,
-			bcc,
-			subject: input.subject,
-			messageId: providerMessageId,
-			inReplyTo: headers["In-Reply-To"] ?? null,
-			references: (headers.References ?? "").split(/\s+/).filter(Boolean),
-			text: prepared.text ?? null,
-			html: prepared.html ?? null,
-			replyTo: input.replyTo ?? null,
-			headers,
-			attachments: prepared.attachments.map((attachment) => ({
-				filename: attachment.filename,
-				type: attachment.type,
-				content: attachment.content,
-				disposition: attachment.disposition === "inline" && attachment.contentId ? "inline" : "attachment",
-				contentId: attachment.contentId ?? null,
-			})),
-		});
-		// Stored best effort and logged by the helper; maintenance materializes it later.
-		if (!canonicalKey) throw new Error("canonical copy not stored");
-	});
-
-	// A fresh message starts its own conversation; Cloudflare's Message-ID is what
-	// any reply will name in In-Reply-To, so key the thread by it.
-	await step("message_state", () =>
-		db
+		// A fresh message starts its own conversation; Cloudflare's Message-ID is what
+		// any reply will name in In-Reply-To, so key the thread by it.
+		const threadId = input.threadId ?? normalizeMessageId(response.messageId) ?? messageId;
+		await db
 			.update(messages)
 			.set({
 				status: "sent",
-				providerMessageId,
-				threadId: input.threadId ?? normalizeMessageId(providerMessageId) ?? messageId,
-				...(canonicalKey ? { rawR2Key: canonicalKey } : {}),
+				providerMessageId: response.messageId,
+				threadId,
 			})
-			.where(eq(messages.id, messageId)),
-	);
-	await step("webhooks", () =>
-		dispatchWebhooks(env, input.userId, "message.outbound", {
+			.where(eq(messages.id, messageId));
+		// Notes taken while the message waited in the queue keyed its conversation by
+		// the message id; move them onto the thread key the send just established.
+		if (threadId !== messageId) {
+			await db
+				.update(conversationNotes)
+				.set({ threadKey: threadId })
+				.where(and(eq(conversationNotes.mailboxId, mailboxId), eq(conversationNotes.threadKey, messageId)));
+		}
+		await db.update(outboundJobs).set({ status: "sent", updatedAt: new Date() }).where(eq(outboundJobs.id, jobId));
+		await emitAfterDeliver(env, { messageId, from, to: toAddr });
+		if (input.followUpDays) {
+			// The message is already out; a reminder that cannot be stored must not fail the send.
+			await setFollowUp(env, { messageId, userId: input.userId, days: input.followUpDays }).catch((error) => console.error("Follow-up reminder skipped", error));
+		}
+
+		await dispatchWebhooks(env, input.userId, "message.outbound", {
 			messageId,
-			providerMessageId,
+			providerMessageId: response.messageId,
 			to: toAddr,
 			cc: cc.length ? joinEmailAddressList(cc) : undefined,
-		}),
-	);
-	await step("audit_log", () =>
-		createAuditLog(env, {
+		});
+		await createAuditLog(env, {
 			actorUserId: input.userId,
 			mailboxId,
 			messageId,
 			action: "email.send",
 			metadata: { to: toAddr, cc: cc.length ? joinEmailAddressList(cc) : undefined, subject: input.subject },
-		}),
-	);
-	if (degraded.length) {
-		// What reconciliation needs: the provider's id for the message and what is missing.
-		const note = `accepted as ${providerMessageId}; post-acceptance failures: ${degraded.join(", ")}`;
-		await db.update(outboundJobs).set({ status: "sent", error: note.slice(0, 1000), updatedAt: new Date() }).where(eq(outboundJobs.id, jobId))
-			.catch((error) => log(`send.post-acceptance note failed message=${messageId} job=${jobId}`, safeErrorText(error)));
-		log(`send.post-acceptance degraded message=${messageId} job=${jobId} provider=${providerMessageId} issues=${degraded.join(",")}`);
-	}
-	return { status: "accepted", messageId, providerMessageId, degraded };
-}
-
-/**
- * Record a failure before the delivery boundary and return the error to throw. The
- * classification is never replaced by a failure of this bookkeeping.
- */
-async function failAttempt(
-	env: CloudflareEnv,
-	delivery: PreparedDelivery,
-	error: SendError,
-	policy: FailedAttemptPolicy,
-): Promise<SendError> {
-	const { input, messageId, jobId } = delivery;
-	const db = getDb(env);
-	const quietly = async (label: string, run: () => Promise<unknown>) => {
-		try {
-			await run();
-			return true;
-		} catch (cause) {
-			log(`send.failure-bookkeeping ${label} failed message=${messageId} job=${jobId}`, safeErrorText(cause));
-			return false;
-		}
-	};
-	const summary = `${error.kind}/${error.reason} delivery=${error.delivery}: ${error.message}`.slice(0, 1000);
-	if (policy === "discard") {
-		// The client keeps the message and retries, so a failed copy would only pile up. The
-		// job row stays as the record of the attempt (message_id is set null by the
-		// cascade), without the message content the client still holds.
-		await quietly("job", () =>
-			db
-				.update(outboundJobs)
-				.set({
-					status: "failed",
-					error: summary,
-					payload: JSON.stringify({ discarded: true, delivery: error.delivery, mailboxId: delivery.mailboxId, from: delivery.from, to: delivery.to, cc: delivery.cc, bcc: delivery.bcc, subject: input.subject }),
-					updatedAt: new Date(),
-				})
-				.where(eq(outboundJobs.id, jobId)),
-		);
-		// Row first, objects after its delete committed: a row never names a missing object.
-		let keys: string[] = [];
-		const removed = await quietly("discard", async () => {
-			keys = (await db.select({ key: messageAttachments.r2Key }).from(messageAttachments).where(eq(messageAttachments.messageId, messageId))).map((row) => row.key);
-			await db.delete(messages).where(eq(messages.id, messageId));
 		});
-		if (removed) {
-			for (const key of keys) await quietly("discard-object", () => env.BUCKET.delete(key));
-		} else {
-			// Could not remove it: at least never leave it looking queued.
-			await quietly("message", () => db.update(messages).set({ status: "failed" }).where(eq(messages.id, messageId)));
+	} catch (err) {
+		if (accepted) {
+			// The provider already took the message. A late bookkeeping error must not mark it failed or
+			// make the caller retry (a queue or JMAP retry would send it twice), so it is only logged.
+			console.error("Post-send bookkeeping failed", err);
+			return;
 		}
-	} else {
-		await quietly("job", () =>
-			db.update(outboundJobs).set({ status: "failed", error: summary, updatedAt: new Date() }).where(eq(outboundJobs.id, jobId)),
-		);
-		await quietly("message", () => db.update(messages).set({ status: "failed" }).where(eq(messages.id, messageId)));
+		const error = err instanceof Error ? err.message : "Send failed";
+		await db.update(messages).set({ status: "failed" }).where(eq(messages.id, messageId));
+		await db
+			.update(outboundJobs)
+			.set({ status: "failed", error, updatedAt: new Date() })
+			.where(eq(outboundJobs.id, jobId));
+		await dispatchWebhooks(env, input.userId, "message.failed", { messageId, error });
+		throw err;
 	}
-	await quietly("webhooks", () =>
-		dispatchWebhooks(env, input.userId, "message.failed", {
-			messageId,
-			error: error.message,
-			...(policy === "discard" ? { retained: false } : {}),
-		}),
-	);
-	return error;
 }
 
 export type OutboundQueueMessage = {
@@ -509,9 +364,11 @@ export type OutboundQueueMessage = {
 	scheduledAt: string;
 };
 
-async function enqueueScheduledDelivery(
+/** Wakes the outbound queue when a job is due; runs again at the delay cap for later times. */
+export async function enqueueOutboundJob(
 	env: CloudflareEnv,
-	delivery: PreparedDelivery,
+	jobId: string,
+	messageId: string,
 	scheduledAt: Date,
 ): Promise<void> {
 	const delaySeconds = Math.min(
@@ -521,27 +378,24 @@ async function enqueueScheduledDelivery(
 	await env.OUTBOUND_QUEUE.send(
 		{
 			kind: "email.scheduled",
-			jobId: delivery.jobId,
-			messageId: delivery.messageId,
+			jobId,
+			messageId,
 			scheduledAt: scheduledAt.toISOString(),
 		},
 		{ delaySeconds },
 	);
 }
 
-export async function processOutboundQueue(
+async function enqueueScheduledDelivery(
 	env: CloudflareEnv,
-	payload: OutboundQueueMessage,
+	delivery: PreparedDelivery,
+	scheduledAt: Date,
 ): Promise<void> {
-	const db = getDb(env);
-	const [job] = await db
-		.select({ status: outboundJobs.status, payload: outboundJobs.payload })
-		.from(outboundJobs)
-		.where(eq(outboundJobs.id, payload.jobId))
-		.limit(1);
-	if (!job || job.status !== "queued") return;
-	const scheduledAt = new Date(payload.scheduledAt);
-	const input = JSON.parse(job.payload) as SendEmailInput;
+	await enqueueOutboundJob(env, delivery.jobId, delivery.messageId, scheduledAt);
+}
+
+function deliveryFromJob(jobId: string, messageId: string, payload: string): PreparedDelivery {
+	const input = JSON.parse(payload) as SendEmailInput;
 	const to = toRecipientList(input.to);
 	const cc = toRecipientList(input.cc);
 	const bcc = toRecipientList(input.bcc);
@@ -552,10 +406,10 @@ export async function processOutboundQueue(
 	const headers: Record<string, string> = { ...input.headers };
 	if (inReplyTo) headers["In-Reply-To"] = `<${inReplyTo}>`;
 	if (references.length > 0) headers.References = formatMessageIdHeader(references);
-	const delivery: PreparedDelivery = {
+	return {
 		input,
-		messageId: payload.messageId,
-		jobId: payload.jobId,
+		messageId,
+		jobId,
 		from: input.from,
 		mailboxId: input.mailboxId,
 		to,
@@ -564,10 +418,74 @@ export async function processOutboundQueue(
 		headers,
 		attachments: [],
 	};
+}
+
+/** With `dueAt`, the claim also requires the job to still hold that send time, so a
+ * reschedule that lands after the due check cannot be overtaken by the old time. */
+function claimJob(db: ReturnType<typeof getDb>, jobId: string, dueAt?: Date | null) {
+	return db
+		.update(outboundJobs)
+		.set({ status: "sending", updatedAt: new Date() })
+		.where(and(
+			eq(outboundJobs.id, jobId),
+			eq(outboundJobs.status, "queued"),
+			...(dueAt ? [eq(outboundJobs.scheduledAt, dueAt)] : []),
+		))
+		.returning({ id: outboundJobs.id });
+}
+
+/**
+ * Sends a scheduled message before its due time. The job is claimed the same way
+ * the queue consumer claims it, so send-now and the queued delivery cannot both send.
+ * Returns false when the message has already left the queue.
+ */
+export async function sendScheduledMessageNow(env: CloudflareEnv, messageId: string): Promise<boolean> {
+	const db = getDb(env);
+	const [job] = await db
+		.select({ id: outboundJobs.id, payload: outboundJobs.payload })
+		.from(outboundJobs)
+		.where(and(eq(outboundJobs.messageId, messageId), eq(outboundJobs.status, "queued"), isNotNull(outboundJobs.scheduledAt)))
+		.limit(1);
+	if (!job) return false;
+	const delivery = deliveryFromJob(job.id, messageId, job.payload);
+	// Load first: a failure here must leave the job queued so the scheduled send can retry.
+	delivery.attachments = await hydrateOutboundAttachmentContents(env, await loadMessageAttachmentRefs(env, messageId));
+	const claimed = await claimJob(db, job.id);
+	if (!claimed.length) return false;
+	await deliverEmail(env, delivery);
+	return true;
+}
+
+export async function processOutboundQueue(
+	env: CloudflareEnv,
+	payload: OutboundQueueMessage,
+): Promise<void> {
+	const db = getDb(env);
+	const [job] = await db
+		.select({ status: outboundJobs.status, payload: outboundJobs.payload, scheduledAt: outboundJobs.scheduledAt })
+		.from(outboundJobs)
+		.where(eq(outboundJobs.id, payload.jobId))
+		.limit(1);
+	if (!job || job.status !== "queued") return;
+	// The job row is authoritative: rescheduling edits it while queued messages
+	// already in flight still carry the old time.
+	const scheduledAt = job.scheduledAt ?? new Date(payload.scheduledAt);
+	const delivery = deliveryFromJob(payload.jobId, payload.messageId, job.payload);
 	if (scheduledAt.getTime() > Date.now()) {
 		await enqueueScheduledDelivery(env, delivery, scheduledAt);
 		return;
 	}
-	delivery.attachments = await loadMessageAttachmentContents(env, payload.messageId);
-	await deliverEmail(env, delivery, "retain");
+	// Load first: a failure here must leave the job queued so the queue retry can send it.
+	delivery.attachments = await hydrateOutboundAttachmentContents(env, await loadMessageAttachmentRefs(env, payload.messageId));
+	// Claim the job before delivering. Cancelling deletes only a job that is still
+	// "queued", so exactly one of cancel and delivery wins.
+	const claimed = await claimJob(db, payload.jobId, job.scheduledAt);
+	if (!claimed.length) {
+		// Lost to a cancel or another consumer, or the send time moved after we
+		// read it. In the last case the job is still queued: look again.
+		const [current] = await db.select({ status: outboundJobs.status }).from(outboundJobs).where(eq(outboundJobs.id, payload.jobId)).limit(1);
+		if (current?.status === "queued") await processOutboundQueue(env, payload);
+		return;
+	}
+	await deliverEmail(env, delivery);
 }

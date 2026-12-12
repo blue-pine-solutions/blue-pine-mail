@@ -7,9 +7,9 @@ Blue Pine Solutions Mail is a downstream distribution of Mailflare. This file re
 | Blue Pine public source and releases | https://github.com/blue-pine-solutions/blue-pine-mail (`public`) |
 | Blue Pine development | Blue Pine's private development repository (`origin`) |
 | Upstream | https://github.com/hieunc229/mailflare (`upstream`) |
-| Current upstream base | `ccca978b777a3b9b8e9b75b6436e2d1b5427b9b5` (upstream `main`; package version 0.4.0), certified 2026-09-29 |
-| Blue Pine main containing it | `2f9be7b8642f1be8b60a1f266acb1909033e303a` (integration merge `0e28557`, promoted to `main` 2026-09-29) |
-| Previous upstream base | `c57671f` (2026-09-28) |
+| Current upstream base | `e650082bbb2dce3246ceec01e3bf8c7292ebb41` (upstream tag `v0.6.0`, package version 0.6.0), integrated 2026-12-12 |
+| Blue Pine integration branch | `integrate/upstream-2026-12-12-v0.6.0-final` |
+| Previous upstream base | `ccca978b777a3b9b8e9b75b6436e2d1b5427b9b5` (package version 0.4.0) |
 
 Update these SHAs after every upstream integration. The next integration merges new upstream commits on top of the current upstream base.
 

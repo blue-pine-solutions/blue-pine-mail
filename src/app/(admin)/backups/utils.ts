@@ -1,14 +1,17 @@
 import { authFetch } from "@/lib/auth/client";
+import { formatUserDate } from "@/lib/time/utils";
 import type { BackupItem, BackupsResponse, BackupSettings } from "./types";
+import { prepareUpload } from "@/lib/uploads/client";
+import type { RestorePreview } from "@/lib/backups/preview";
 
 export const WEEKDAYS = [
-	{ value: 0, label: "Sunday" },
-	{ value: 1, label: "Monday" },
-	{ value: 2, label: "Tuesday" },
-	{ value: 3, label: "Wednesday" },
-	{ value: 4, label: "Thursday" },
-	{ value: 5, label: "Friday" },
-	{ value: 6, label: "Saturday" },
+	{ value: 0, labelKey: "weekday.0" as const },
+	{ value: 1, labelKey: "weekday.1" as const },
+	{ value: 2, labelKey: "weekday.2" as const },
+	{ value: 3, labelKey: "weekday.3" as const },
+	{ value: 4, labelKey: "weekday.4" as const },
+	{ value: 5, labelKey: "weekday.5" as const },
+	{ value: 6, labelKey: "weekday.6" as const },
 ];
 
 export async function fetchBackups(): Promise<BackupsResponse> {
@@ -40,12 +43,28 @@ export async function removeBackup(id: string): Promise<void> {
 	if (!response.ok) throw new Error(data.error ?? "Failed to delete backup");
 }
 
-export async function restoreBackup(file: File): Promise<void> {
+export async function previewRestore(file: File): Promise<RestorePreview> {
 	const form = new FormData();
 	form.set("backup", file);
-	const response = await authFetch("/api/backups/restore", { method: "POST", body: form });
-	const data = (await response.json()) as { error?: string };
+	const upload = await prepareUpload(form);
+	const response = await authFetch("/api/backups/restore/preview", { method: "POST", ...upload });
+	const data = (await response.json()) as { error?: string; preview?: RestorePreview };
+	if (!response.ok || !data.preview) throw new Error(data.error ?? "Failed to read the backup");
+	return data.preview;
+}
+
+/** Restores after the preview: `choices` carries the preview's token and the answer to every conflict. */
+export async function restoreBackup(file: File, choices: Record<string, unknown>): Promise<{ missingFiles: string[] }> {
+	const form = new FormData();
+	form.set("backup", file);
+	form.set("choices", JSON.stringify(choices));
+	const upload = await prepareUpload(form);
+	const response = await authFetch("/api/backups/restore", { method: "POST", ...upload });
+	const data = (await response.json()) as { error?: string; missingFiles?: string[] };
 	if (!response.ok) throw new Error(data.error ?? "Failed to restore backup");
+	// A full restore replaced the sessions too: sign in again. One app's restore leaves them.
+	if (!choices.onlyApp) window.location.assign("/login");
+	return { missingFiles: data.missingFiles ?? [] };
 }
 
 export async function downloadBackup(backup: BackupItem): Promise<void> {
@@ -67,10 +86,10 @@ export async function downloadBackup(backup: BackupItem): Promise<void> {
 
 export function formatBackupDate(value: string | null): string {
 	if (!value) return "-";
-	return new Intl.DateTimeFormat(undefined, {
+	return formatUserDate(value, {
 		dateStyle: "medium",
 		timeStyle: "short",
-	}).format(new Date(value));
+	});
 }
 
 export function formatBackupSize(value: number | null): string {

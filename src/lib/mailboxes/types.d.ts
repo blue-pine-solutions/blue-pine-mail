@@ -18,12 +18,11 @@ export type AuditAction =
 	| "auth.login"
 	| "auth.logout"
 	| "email.send"
+	| "email.approve_send"
 	| "email.read"
 	| "email.delete"
 	| "permission.change"
-	| "mailbox.access"
-	| "mail_app_password.create"
-	| "mail_app_password.revoke";
+	| "mailbox.access";
 
 export type AuditLogInput = {
 	actorUserId?: string | null;

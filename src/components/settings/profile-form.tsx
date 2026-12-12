@@ -1,34 +1,46 @@
 "use client";
 
+import { Skeleton } from "@/components/ui/skeleton";
 import { useState } from "react";
-import { Button } from "@/components/ui/button";
-import { Input } from "@/components/ui/input";
-import { Label } from "@/components/ui/label";
+import { useLanguage } from "@/components/language-provider";
+import { useSelectedMailbox } from "@/components/mailbox-provider";
+import { EditableRow, SettingRow } from "@/design-system";
 import { authFetch } from "@/lib/auth/client";
 import { dispatchProfileNameChanged } from "@/lib/profile/name-client";
+import { useSecurityStatus } from "./security-status-store";
+import { StepUpDialog } from "./step-up-dialog";
 import { ProfileAvatarForm } from "./profile-avatar-form";
 import type { ProfileFormProps, ProfileFormResponse } from "./types";
+import { getMailboxAddress, updateCurrentMailboxName } from "./utils";
 
 export function ProfileForm({
-  initialName,
   initialResetEmail,
-  email,
 }: ProfileFormProps) {
-  const [name, setName] = useState(initialName);
-  const [resetEmail, setResetEmail] = useState(initialResetEmail);
-  const [savedName, setSavedName] = useState(initialName);
-  const [savedResetEmail, setSavedResetEmail] = useState(initialResetEmail);
-  const [profileStatus, setProfileStatus] = useState<string | null>(null);
+  const { t } = useLanguage();
+  const { selectedMailbox, setSelectedMailbox, isLoading } = useSelectedMailbox();
+  const [resetEmail, setResetEmail] = useState(initialResetEmail ?? "");
+  const [syncedResetEmail, setSyncedResetEmail] = useState(initialResetEmail);
+  if (syncedResetEmail !== initialResetEmail) {
+    setSyncedResetEmail(initialResetEmail);
+    setResetEmail(initialResetEmail ?? "");
+  }
   const [recoveryStatus, setRecoveryStatus] = useState<string | null>(null);
-  const [savingProfile, setSavingProfile] = useState(false);
-  const [savingRecovery, setSavingRecovery] = useState(false);
+  // The new address waits here until the password or passkey confirmation.
+  const [pendingEmail, setPendingEmail] = useState<string | null>(null);
+  const { status: securityStatus } = useSecurityStatus();
 
-  async function saveProfile(nextName: string, nextResetEmail: string) {
+  // Name and avatar belong to the selected inbox. Only the primary inbox is the
+  // account itself, so the recovery email applies to it alone.
+  const isPrimary = !!selectedMailbox?.isPrimary && selectedMailbox.type === "personal";
+
+  async function saveProfile(nextResetEmail: string, stepUpToken?: string) {
     try {
       const res = await authFetch("/api/settings/profile", {
         method: "PATCH",
+        // With a proof attached, a 401 means the proof was refused, not that the session ended.
+        redirectOnUnauthorized: !stepUpToken,
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ name: nextName, resetEmail: nextResetEmail }),
+        body: JSON.stringify({ resetEmail: nextResetEmail, stepUpToken }),
       });
       const data = (await res.json()) as ProfileFormResponse;
 
@@ -36,144 +48,100 @@ export function ProfileForm({
         throw new Error(
           typeof data.error === "string"
             ? data.error
-            : "Failed to update account",
+            : t("settings.profile.updateFailed"),
         );
       }
 
-      const savedName = data.user?.name ?? nextName.trim();
-      const savedResetEmail = data.user?.resetEmail ?? "";
-      setName(savedName);
-      setResetEmail(savedResetEmail);
-      setSavedName(savedName);
-      setSavedResetEmail(savedResetEmail);
-      dispatchProfileNameChanged(savedName);
+      setResetEmail(data.user?.resetEmail ?? "");
     } catch (error) {
       throw error instanceof Error
         ? error
-        : new Error("Failed to update account");
+        : new Error(t("settings.profile.updateFailed"));
     }
   }
 
-  async function onProfileSubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setSavingProfile(true);
-    setProfileStatus(null);
-    try {
-      await saveProfile(name, savedResetEmail);
-      setProfileStatus("Saved");
-    } catch (error) {
-      setProfileStatus(
-        error instanceof Error ? error.message : "Failed to update account",
-      );
-    } finally {
-      setSavingProfile(false);
-    }
+  async function saveName(next: string) {
+    if (!selectedMailbox) return;
+    const updated = await updateCurrentMailboxName(selectedMailbox.id, next);
+    setSelectedMailbox({ ...selectedMailbox, ...updated });
+    // The primary inbox is the account, so its name is the profile name.
+    if (isPrimary) dispatchProfileNameChanged(updated.displayName ?? "");
   }
 
-  async function onRecoverySubmit(event: React.FormEvent<HTMLFormElement>) {
-    event.preventDefault();
-    setSavingRecovery(true);
+  async function saveRecovery(stepUpToken: string) {
+    if (pendingEmail === null) return;
     setRecoveryStatus(null);
     try {
-      await saveProfile(savedName, resetEmail);
-      setRecoveryStatus("Saved");
+      await saveProfile(pendingEmail, stepUpToken);
+      setRecoveryStatus(t("common.saved"));
     } catch (error) {
       setRecoveryStatus(
         error instanceof Error
           ? error.message
-          : "Failed to update recovery email",
+          : t("settings.profile.recoveryFailed"),
       );
-    } finally {
-      setSavingRecovery(false);
     }
   }
 
+  if (!isLoading && !selectedMailbox) {
+    return <p className="text-sm text-neutral-500">{t("settings.signature.selectInbox")}</p>;
+  }
+
+  const loading = isLoading || !selectedMailbox;
+  const address = selectedMailbox ? getMailboxAddress(selectedMailbox) : "";
+  const canManage = selectedMailbox?.permission === "full_access";
+
   return (
     <>
-      <form
-        onSubmit={onProfileSubmit}
-        className="space-y-6 rounded-b-lg rounded-t-3xl bg-white p-6"
-      >
-        <div className="flex items-center gap-4">
-          <ProfileAvatarForm name={name} colorSeed={email} />
-          <div>
-            <p className="text-sm font-medium text-neutral-900">
-              Profile picture
-            </p>
-            <p className="mt-1 text-sm text-neutral-500">
-              Choose a picture to show across your account.
-            </p>
-          </div>
-        </div>
-
-        <div className="space-y-2">
-          <Label htmlFor="name">Name</Label>
-          <Input
-            id="name"
-            value={name}
-            onChange={(event) => setName(event.target.value)}
-            required
-          />
-        </div>
-        <div className="space-y-2">
-          <Label htmlFor="accountEmail">Current email</Label>
-          <Input
-            id="accountEmail"
-            value={email}
-            type="email"
-            readOnly
-            aria-readonly="true"
-            className="bg-neutral-50"
-          />
-        </div>
-
-        <div className="flex items-center gap-3">
-          <Button
-            type="submit"
-            disabled={savingProfile || name.trim() === savedName}
-          >
-            {savingProfile ? "Saving..." : "Save profile"}
-          </Button>
-          {profileStatus && (
-            <p className="text-sm text-neutral-500">{profileStatus}</p>
+      <SettingRow label={t("settings.profile.pictureTitle")} description={t("settings.profile.pictureDescription")}>
+        <div className="flex md:justify-end">
+          {selectedMailbox && !isLoading ? (
+            <ProfileAvatarForm
+              mailboxId={selectedMailbox.id}
+              initialHasAvatar={!!selectedMailbox.hasAvatar}
+              name={selectedMailbox.displayName || selectedMailbox.localPart}
+              colorSeed={address}
+            />
+          ) : (
+            <Skeleton className="h-20 w-20 rounded-full" />
           )}
         </div>
-      </form>
+      </SettingRow>
+      {loading ? <Skeleton className="h-14 w-full" /> : <EditableRow
+        id="name"
+        autoComplete="name"
+        label={t("common.name")}
+        value={selectedMailbox.displayName ?? ""}
+        placeholder={selectedMailbox.localPart}
+        required={isPrimary}
+        disabled={!canManage}
+        onSave={saveName}
+      />}
+      <SettingRow label={t("settings.profile.currentEmail")}>
+        <p className="break-all text-right text-sm text-fg-muted">{address}</p>
+      </SettingRow>
 
-      <form
-        onSubmit={onRecoverySubmit}
-        className="space-y-4 rounded-lg bg-white p-6"
-      >
-        <div>
-          <h3 className="text-lg font-semibold text-neutral-900">
-            Recovery email
-          </h3>
-          <p className="mt-1 text-sm text-neutral-500">
-            Used to recover access if you cannot sign in.
-          </p>
-        </div>
-        <div className="space-y-2">
-          <Label htmlFor="resetEmail">Email address</Label>
-          <Input
-            id="resetEmail"
-            value={resetEmail}
-            onChange={(event) => setResetEmail(event.target.value)}
-            type="email"
-            placeholder="recovery@example.com"
-          />
-        </div>
-        <div className="flex items-center gap-3">
-          <Button
-            type="submit"
-            disabled={savingRecovery || resetEmail.trim() === savedResetEmail}
-          >
-            {savingRecovery ? "Saving..." : "Save recovery email"}
-          </Button>
-          {recoveryStatus && (
-            <p className="text-sm text-neutral-500">{recoveryStatus}</p>
-          )}
-        </div>
-      </form>
+      {isPrimary && (initialResetEmail === undefined ? <Skeleton className="h-14 w-full" /> : <EditableRow
+        id="resetEmail"
+        type="email"
+        autoComplete="email"
+        label={t("settings.profile.recoveryTitle")}
+        description={<>{t("settings.profile.recoveryDescription")}{recoveryStatus && <span role="status" className="block">{recoveryStatus}</span>}</>}
+        value={resetEmail}
+        placeholder="recovery@example.com"
+        // Changing where password-reset mail goes asks for the password or a passkey first.
+        onSave={(next) => { setRecoveryStatus(null); setPendingEmail(next); }}
+      />)}
+      <StepUpDialog
+        open={pendingEmail !== null}
+        hasPassword={securityStatus?.passwordSet ?? true}
+        hasPasskey={(securityStatus?.passkeys.length ?? 0) > 0}
+        requireSecondFactor={securityStatus?.requireSecondFactor ?? false}
+        totpEnabled={securityStatus?.totpEnabled ?? false}
+        action="profile.recovery_email"
+        onOpenChange={(open) => { if (!open) setPendingEmail(null); }}
+        onAuthorized={saveRecovery}
+      />
     </>
   );
 }

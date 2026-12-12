@@ -2,7 +2,8 @@
 
 import Link from "next/link";
 import { useState } from "react";
-import { KeyRound } from "lucide-react";
+import { KeyRound } from "@/components/icons";
+import { useLanguage } from "@/components/language-provider";
 import { AuthShell } from "@/components/auth/auth-shell";
 import { TurnstileField } from "@/components/auth/turnstile";
 import { Button } from "@/components/ui/button";
@@ -11,6 +12,7 @@ import { Label } from "@/components/ui/label";
 import { requestPasswordReset } from "./utils";
 
 export function ForgotPasswordClient() {
+	const { t } = useLanguage();
 	const [error, setError] = useState<string | null>(null);
 	const [loading, setLoading] = useState(false);
 	const [sent, setSent] = useState(false);
@@ -23,13 +25,13 @@ export function ForgotPasswordClient() {
 		try {
 			const result = await requestPasswordReset(new FormData(event.currentTarget));
 			if (!result.ok) {
-				setError(result.error ?? "Something went wrong. Please try again.");
+				setError(result.error ?? t("auth.forgot.error"));
 				setTurnstileReset((value) => value + 1);
 				return;
 			}
 			setSent(true);
 		} catch {
-			setError("Unable to reach the server. Please try again.");
+			setError(t("auth.serverUnreachable"));
 			setTurnstileReset((value) => value + 1);
 		} finally {
 			setLoading(false);
@@ -39,30 +41,34 @@ export function ForgotPasswordClient() {
 	return (
 		<AuthShell
 			icon={KeyRound}
-			title="Reset your password"
+			title={t("auth.forgot.title")}
 			description={
-				sent
-					? "If that account has a recovery email, a reset link is on its way. It works for 30 minutes."
-					: "Enter the address you sign in with. We will send a reset link to the recovery email on the account."
+				sent ? undefined : t("auth.forgot.description")
 			}
 			footer={
 				<Link href="/login" className="text-sm text-neutral-500 hover:text-neutral-800">
-					Back to sign in
+					{t("auth.backToSignIn")}
 				</Link>
 			}
 		>
+			{sent && (
+				<p role="status" className="rounded-2xl border border-emerald-100 bg-emerald-50 px-4 py-3 text-sm font-medium text-emerald-800">
+					{t("auth.forgot.sent")}
+				</p>
+			)}
 			{!sent && (
 				<form onSubmit={onSubmit} className="space-y-5">
 					<div className="space-y-2">
-						<Label htmlFor="email">Email</Label>
+						<Label htmlFor="email">{t("auth.email")}</Label>
 						<Input id="email" name="email" type="email" autoComplete="email" required autoFocus />
+						<p className="text-xs text-neutral-500">{t("auth.forgot.hint")}</p>
 					</div>
 					{error && (
-						<p className="rounded-2xl border border-red-100 bg-red-50 px-4 py-3 text-sm font-medium text-red-700">{error}</p>
+						<p role="alert" className="rounded-2xl border border-red-100 bg-red-50 px-4 py-3 text-sm font-medium text-red-700">{error}</p>
 					)}
 					<TurnstileField resetSignal={turnstileReset} />
 					<Button type="submit" className="h-11 w-full rounded-full px-6 active:scale-[0.98]" disabled={loading}>
-						{loading ? "Sending..." : "Send reset link"}
+						{loading ? t("auth.sending") : t("auth.sendReset")}
 					</Button>
 				</form>
 			)}

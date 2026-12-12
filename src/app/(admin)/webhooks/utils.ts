@@ -1,4 +1,8 @@
+import type { TranslationKey } from "@/lib/i18n/types";
+import { defaultTranslator } from "@/lib/i18n/utils";
 import { authFetch } from "@/lib/auth/client";
+import { requestError } from "@/lib/http/client-error";
+import { formatUserDate } from "@/lib/time/utils";
 import type {
 	CreateWebhookInput,
 	UpdateWebhookInput,
@@ -7,24 +11,24 @@ import type {
 	WebhookEvent,
 } from "./types";
 
-export const WEBHOOK_EVENTS: { value: WebhookEvent; label: string; hint: string }[] = [
-	{ value: "message.inbound", label: "Inbound message", hint: "A message was received and stored" },
-	{ value: "message.outbound", label: "Outbound message", hint: "A message was sent" },
-	{ value: "message.failed", label: "Delivery failure", hint: "An outbound message failed" },
+export const WEBHOOK_EVENTS: { value: WebhookEvent; labelKey: TranslationKey; hintKey: TranslationKey }[] = [
+	{ value: "message.inbound", labelKey: "webhooks.event.inbound", hintKey: "webhooks.event.inboundHint" },
+	{ value: "message.outbound", labelKey: "webhooks.event.outbound", hintKey: "webhooks.event.outboundHint" },
+	{ value: "message.failed", labelKey: "webhooks.event.failed", hintKey: "webhooks.event.failedHint" },
 ];
 
 export const DELIVERY_STATUS_LABELS = {
-	pending: "Pending",
-	delivered: "Delivered",
-	failed: "Failed",
-	retrying: "Retrying",
-	exhausted: "Gave up",
-} as const;
+	pending: "webhooks.status.pending",
+	delivered: "webhooks.status.delivered",
+	failed: "webhooks.status.failed",
+	retrying: "webhooks.status.retrying",
+	exhausted: "webhooks.status.exhausted",
+} as const satisfies Record<string, TranslationKey>;
 
 async function readJson<T>(res: Response): Promise<T> {
-	const json = (await res.json()) as T & { error?: unknown };
+	const json = (await res.json()) as T & { error?: unknown; code?: unknown };
 	if (!res.ok) {
-		throw new Error(typeof json.error === "string" ? json.error : "Request failed");
+		throw requestError(json, defaultTranslator("domains.requestFailed"));
 	}
 	return json;
 }
@@ -45,6 +49,8 @@ export async function createWebhook(input: CreateWebhookInput) {
 	return readJson<{ id: string; secret: string }>(
 		await authFetch("/api/webhooks", {
 			method: "POST",
+			// A 401 means "confirm it is you", not "signed out": the page opens the step-up dialog.
+			redirectOnUnauthorized: false,
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(input),
 		}),
@@ -55,6 +61,7 @@ export async function updateWebhook(id: string, input: UpdateWebhookInput) {
 	return readJson<{ ok: boolean; secret?: string }>(
 		await authFetch(`/api/webhooks/${id}`, {
 			method: "PATCH",
+			redirectOnUnauthorized: false,
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(input),
 		}),
@@ -85,7 +92,7 @@ export function formatTimestamp(value: string | number | null | undefined): stri
 	const numeric = typeof value === "number" ? value : Date.parse(String(value));
 	if (!Number.isFinite(numeric)) return "—";
 	const ms = numeric < 1e12 ? numeric * 1000 : numeric;
-	return new Date(ms).toLocaleString();
+	return formatUserDate(new Date(ms), { dateStyle: "medium", timeStyle: "short" });
 }
 
 export function formatDuration(ms: number | null): string {

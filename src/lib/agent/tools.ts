@@ -1,5 +1,7 @@
 import { and, desc, eq, isNull, lt, or } from "drizzle-orm";
+import { draftsVisibleTo, isOthersDraft } from "@/lib/email/draft-access";
 import { z } from "zod";
+import { scheduledMessageCondition } from "@/lib/email/scheduled";
 import { getDb } from "@/db";
 import { agentDraftMetadata, domains, mailboxes, messages } from "@/db/schema";
 import { buildSnippet } from "@/lib/email/parse";
@@ -17,6 +19,7 @@ import { getReplyRecipients } from "./reply";
 import { formatAgentDraftBody } from "./draft-format";
 import { editAgentDraft } from "./edit-draft";
 import { requestAgentSend } from "./approvals/utils";
+import { toolEmailSchema } from "./schema-utils";
 import type { AgentDraftEditInput } from "./types";
 
 const id = z.string().min(1).max(160);
@@ -24,11 +27,11 @@ const body = z.string().trim().min(1).max(40_000).describe("The recipient-facing
 const limit = z.number().int().min(1).max(50).default(20);
 
 export const emailToolSchemas = {
-	list_emails: z.object({ folder: z.enum(["inbox", "sent", "draft", "archived", "trash", "spam"]).default("inbox"), limit, cursor: id.optional() }),
+	list_emails: z.object({ folder: z.enum(["inbox", "sent", "scheduled", "draft", "archived", "trash", "spam"]).default("inbox"), limit, cursor: id.nullish().describe("Omit or set to null for the first page. For subsequent pages, use only the exact nextCursor returned by list_emails for this mailbox and folder. Stop when nextCursor is null. Never invent a cursor or use a page number or offset such as '0'.") }),
 	get_email: z.object({ emailId: id }),
 	get_thread: z.object({ emailId: id }),
-	search_emails: z.object({ query: z.string().trim().min(1).max(300), folder: z.enum(["inbox", "sent", "draft", "archived", "trash", "spam"]).optional(), limit }),
-	draft_email: z.object({ to: z.string().email(), subject: z.string().trim().min(1).max(500), body }),
+	search_emails: z.object({ query: z.string().trim().min(1).max(300), folder: z.enum(["inbox", "sent", "scheduled", "draft", "archived", "trash", "spam"]).optional(), limit }),
+	draft_email: z.object({ to: toolEmailSchema, subject: z.string().trim().min(1).max(500), body }),
 	draft_reply: z.object({ emailId: id, body, replyAll: z.boolean().default(false) }),
 	edit_draft: z.object({
 		draftId: id, expectedRevision: z.number().int().positive(),
@@ -47,13 +50,13 @@ export const emailToolSchemas = {
 } as const;
 
 export const emailToolDescriptions: Record<EmailToolName, string> = {
-	list_emails: "List email metadata in a mailbox folder with pagination.",
+	list_emails: "List email metadata in a mailbox folder with pagination. Omit cursor or set it to null for the first page; use the returned nextCursor for subsequent pages.",
 	get_email: "Read one email and its attachment metadata without marking it read.",
 	get_thread: "Read the recent conversation containing an email before drafting a reply.",
 	search_emails: "Search email subject and body in this mailbox.",
 	draft_email: "Save a new email draft. This never sends.",
 	draft_reply: "Save a reply draft with recipients and threading derived from the source email. This never sends.",
-	edit_draft: "Update a draft created by the assistant in the selected mailbox. First read it with get_email to get its current revision and attachment IDs. Can change sender, recipients, subject, body, requested schedule, and copy or remove attachments from accessible emails. Use an ISO 8601 send time with timezone offset; null clears it. This never sends or schedules delivery by itself.",
+	edit_draft: "Update a draft created by the assistant in the selected mailbox. First read it with get_email to get its current revision and attachment IDs. Can change sender, recipients, subject, body, requested schedule, and copy or remove attachments from accessible emails. Use an ISO 8601 send time with timezone offset; null clears it. This never sends or schedules delivery by itself. In chat the edit is only proposed and applies after the user approves it.",
 	review_draft_send: "Create a review link for the current assistant draft revision. The user must explicitly confirm before the email is sent or scheduled. This tool never sends or queues an email.",
 	mark_email_read: "Mark an email as read or unread.",
 	move_email: "Move an email to inbox, archive, trash, or spam.",
@@ -63,7 +66,7 @@ export const emailToolDescriptions: Record<EmailToolName, string> = {
 
 export const EMAIL_TOOL_NAMES = Object.keys(emailToolSchemas) as EmailToolName[];
 
-function publicMessage(row: typeof messages.$inferSelect) {
+export function publicMessage(row: typeof messages.$inferSelect) {
 	return {
 		id: row.id, mailboxId: row.mailboxId, from: row.fromAddr, to: row.toAddr,
 		cc: row.ccAddr, subject: row.subject, snippet: row.snippet, direction: row.direction,
@@ -73,7 +76,7 @@ function publicMessage(row: typeof messages.$inferSelect) {
 	};
 }
 
-async function requireAccess(context: AgentToolContext, write = false, manage = false) {
+export async function requireAccess(context: AgentToolContext, write = false, manage = false) {
 	const access = await getMailboxAccessLevel(getDb(context.env), context.user, context.mailboxId);
 	if (!access?.canRead || (write && !access.canSendOnBehalf) || (manage && !access.canManage)) {
 		throw new Error("Mailbox not found or permission denied");
@@ -81,21 +84,26 @@ async function requireAccess(context: AgentToolContext, write = false, manage = 
 	return access;
 }
 
-async function ownMessage(context: AgentToolContext, messageId: string) {
+export async function ownMessage(context: AgentToolContext, messageId: string, notFoundMessage = "Message not found") {
 	await requireAccess(context);
 	const [row] = await getDb(context.env).select().from(messages).where(and(eq(messages.id, messageId), eq(messages.mailboxId, context.mailboxId))).limit(1);
-	if (!row || (row.status === "draft" && row.userId !== context.user.id)) throw new Error("Message not found");
+	if (!row || isOthersDraft(row, context.user.id)) throw new Error(notFoundMessage);
 	return row;
 }
 
-async function createDraft(context: AgentToolContext, input: { to: string; cc?: string; subject: string; body: string; source?: typeof messages.$inferSelect }) {
+/** The mailbox's own address, once the user is confirmed to be allowed to send from it. */
+export async function mailboxSender(context: AgentToolContext) {
+	const [mailbox] = await getDb(context.env).select({ localPart: mailboxes.localPart, hostname: domains.hostname }).from(mailboxes).innerJoin(domains, eq(mailboxes.domainId, domains.id)).where(eq(mailboxes.id, context.mailboxId)).limit(1);
+	if (!mailbox) throw new Error("Mailbox not found");
+	return getAuthorizedSenderAddress(context.env, { userId: context.user.id, mailboxId: context.mailboxId, from: `${mailbox.localPart}@${mailbox.hostname}` });
+}
+
+export async function createDraft(context: AgentToolContext, input: { to: string; cc?: string; subject: string; body: string; source?: typeof messages.$inferSelect }) {
 	await requireAccess(context, true);
 	const formattedBody = formatAgentDraftBody(input.body);
 	if (!formattedBody.text) throw new Error("Draft body is empty");
 	const db = getDb(context.env);
-	const [mailbox] = await db.select({ localPart: mailboxes.localPart, hostname: domains.hostname }).from(mailboxes).innerJoin(domains, eq(mailboxes.domainId, domains.id)).where(eq(mailboxes.id, context.mailboxId)).limit(1);
-	if (!mailbox) throw new Error("Mailbox not found");
-	const sender = await getAuthorizedSenderAddress(context.env, { userId: context.user.id, mailboxId: context.mailboxId, from: `${mailbox.localPart}@${mailbox.hostname}` });
+	const sender = await mailboxSender(context);
 	const source = input.source;
 	const references = source ? buildReplyReferences(parseMessageIdList(source.references), source.providerMessageId) : [];
 	const draftId = newId("msg");
@@ -103,12 +111,12 @@ async function createDraft(context: AgentToolContext, input: { to: string; cc?: 
 		id: draftId, userId: context.user.id, mailboxId: context.mailboxId,
 		direction: "outbound", fromAddr: sender.fromAddr, toAddr: input.to, ccAddr: input.cc || null,
 		subject: input.subject, textBody: formattedBody.text, htmlBody: formattedBody.html, snippet: buildSnippet(formattedBody.text, null),
-		status: "draft", read: true, inReplyTo: source?.providerMessageId ?? null,
+		status: "draft", privateDraft: true, read: true, inReplyTo: source?.providerMessageId ?? null,
 		references: references.length ? formatMessageIdHeader(references) : null,
 		threadId: source?.threadId ?? null,
 	});
 	try {
-		await db.insert(agentDraftMetadata).values({ draftId, mailboxId: context.mailboxId, origin: context.origin, sourceMessageId: source?.id ?? null });
+		await db.insert(agentDraftMetadata).values({ draftId, mailboxId: context.mailboxId, origin: context.origin, creatorMcpKeyId: context.origin === "mcp" ? context.mcpKeyId : undefined, sourceMessageId: source?.id ?? null });
 	} catch (error) {
 		await db.delete(messages).where(eq(messages.id, draftId));
 		throw error;
@@ -122,19 +130,20 @@ export async function runEmailTool(context: AgentToolContext, name: EmailToolNam
 	if (name === "list_emails" || name === "search_emails") {
 		await requireAccess(context);
 		const folder = (name === "list_emails" ? input.folder : input.folder) as string | undefined;
-		const conditions = [eq(messages.mailboxId, context.mailboxId)];
+		const conditions = [eq(messages.mailboxId, context.mailboxId), draftsVisibleTo(context.user.id)];
 		if (folder === "draft") conditions.push(eq(messages.status, "draft"), eq(messages.userId, context.user.id));
 		else if (folder === "sent") conditions.push(eq(messages.status, "sent"));
+		else if (folder === "scheduled") conditions.push(scheduledMessageCondition(db));
 		else if (folder === "inbox") conditions.push(eq(messages.status, "received"), isNull(messages.folderId));
 		else if (folder === "archived" || folder === "trash" || folder === "spam") conditions.push(eq(messages.status, folder));
 		else conditions.push(or(eq(messages.userId, context.user.id), eq(messages.direction, "inbound"))!);
-		if (name === "search_emails") conditions.push(...buildSearchConditions(input.query as string));
+		if (name === "search_emails") conditions.push(...buildSearchConditions(input.query as string, context.timeZone));
 		if (input.cursor) {
-			const cursor = await ownMessage(context, input.cursor as string);
-			conditions.push(lt(messages.createdAt, cursor.createdAt));
+			const cursor = await ownMessage(context, input.cursor as string, "Invalid pagination cursor. To start from the first page, omit cursor or set it to null. For subsequent pages, use only the nextCursor returned by list_emails for this mailbox and folder; never invent a cursor or use a page number or offset.");
+			conditions.push(or(lt(messages.createdAt, cursor.createdAt), and(eq(messages.createdAt, cursor.createdAt), lt(messages.id, cursor.id)))!);
 		}
 		const pageSize = input.limit as number;
-		const rows = await db.select().from(messages).where(and(...conditions)).orderBy(desc(messages.createdAt)).limit(pageSize + 1);
+		const rows = await db.select().from(messages).where(and(...conditions)).orderBy(desc(messages.createdAt), desc(messages.id)).limit(pageSize + 1);
 		return { emails: rows.slice(0, pageSize).map(publicMessage), nextCursor: rows.length > pageSize ? rows[pageSize - 1]?.id : null };
 	}
 	if (name === "get_email") {
@@ -149,19 +158,36 @@ export async function runEmailTool(context: AgentToolContext, name: EmailToolNam
 		const rows = anchor.threadId
 			? await db.select().from(messages).where(and(eq(messages.mailboxId, context.mailboxId), eq(messages.threadId, anchor.threadId))).orderBy(desc(messages.createdAt)).limit(21)
 			: [anchor];
-		return { emails: rows.slice(0, 20).reverse().filter((row) => row.status !== "draft" || row.userId === context.user.id).map((row) => ({ ...publicMessage(row), text: (row.textBody || htmlToReadableText(row.htmlBody)).slice(0, 5_000) })), truncated: rows.length > 20 };
+		return { emails: rows.slice(0, 20).reverse().filter((row) => !isOthersDraft(row, context.user.id) && (row.status === "draft" || (row.status !== "spam" && row.status !== "trash") || row.id === anchor.id)).map((row) => ({ ...publicMessage(row), text: (row.textBody || htmlToReadableText(row.htmlBody)).slice(0, 5_000) })), truncated: rows.length > 20 };
 	}
 	if (name === "draft_email") return createDraft(context, { to: input.to as string, subject: input.subject as string, body: input.body as string });
 	if (name === "draft_reply") {
 		const source = await ownMessage(context, input.emailId as string);
 		if (source.direction !== "inbound" || source.status === "spam" || source.status === "trash") throw new Error("Cannot reply to this message");
 		const recipients = await getReplyRecipients(context, source, input.replyAll as boolean);
-		const subject = /^Re:/i.test(source.subject ?? "") ? source.subject! : `Re: ${source.subject ?? ""}`;
+		const subject = /^re\s*(\[\d+\])?\s*:/i.test(source.subject ?? "") ? source.subject! : `Re: ${source.subject ?? ""}`;
 		return createDraft(context, { ...recipients, subject, body: input.body as string, source });
 	}
-	if (name === "edit_draft") return editAgentDraft(context, input as unknown as AgentDraftEditInput);
+	if (name === "edit_draft") {
+		const edit = input as unknown as AgentDraftEditInput;
+		if (context.origin !== "chat") return editAgentDraft(context, edit);
+		// The chat assistant reads untrusted mail, so a rewrite or a removed attachment waits for the user.
+		const row = await ownMessage(context, edit.draftId);
+		const [metadata] = await db.select({ revision: agentDraftMetadata.revision }).from(agentDraftMetadata).where(eq(agentDraftMetadata.draftId, row.id)).limit(1);
+		if (row.status !== "draft" || !metadata || metadata.revision !== edit.expectedRevision) throw new Error("Draft changed; read it again before editing");
+		const current = await listMessageAttachments(context.env, row.id);
+		const removeAttachments = (edit.removeAttachmentIds ?? []).map((id) => current.find((file) => file.id === id)?.filename ?? id);
+		const addAttachments: string[] = [];
+		for (const item of edit.addAttachments ?? []) {
+			const source = await ownMessage(context, item.sourceEmailId);
+			addAttachments.push((await listMessageAttachments(context.env, source.id)).find((file) => file.id === item.attachmentId)?.filename ?? item.attachmentId);
+		}
+		const { draftId: _draftId, expectedRevision: _revision, addAttachments: _add, removeAttachmentIds: _remove, ...fields } = edit;
+		const changes = { ...fields, ...(addAttachments.length ? { addAttachments } : {}), ...(removeAttachments.length ? { removeAttachments } : {}) };
+		return { action: name, status: "pending_approval", edit, changes, emails: [publicMessage(row)] };
+	}
 	if (name === "review_draft_send") {
-		if (context.origin !== "chat") throw new Error("Open the draft in the web app to review delivery");
+		if (context.origin !== "chat") throw new Error("Open the draft in Mailflare to review delivery");
 		const draft = await ownMessage(context, input.draftId as string);
 		if (draft.status !== "draft") throw new Error("Draft not found in the selected mailbox");
 		const result = await requestAgentSend(context.env, context.user, input.draftId as string, input.expectedRevision as number);

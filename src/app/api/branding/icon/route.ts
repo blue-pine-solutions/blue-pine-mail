@@ -3,23 +3,26 @@ import { getDb } from "@/db";
 import { appSettings } from "@/db/schema";
 import { APP_SETTINGS_ID } from "@/lib/branding/service";
 import { getEnvAsync } from "@/lib/cloudflare";
-import { getFeaturePolicy } from "@/lib/distribution/features";
+import { getLicenseEntitlements } from "@/lib/licenses/service";
 
 export const dynamic = "force-dynamic";
 export const revalidate = 0;
 
 async function getDefaultIcon(env: CloudflareEnv): Promise<Response> {
 	const asset = await env.ASSETS.fetch("https://mailflare.local/icon-96.png");
-	return new Response(await asset.arrayBuffer(), {
+	const headers = new Headers(asset.headers);
+	// The asset binding defaults to revalidation; this endpoint uses a versioned URL on changes.
+	if (asset.ok) headers.set("Cache-Control", "public, max-age=3600");
+	return new Response(asset.body, {
 		status: asset.status,
 		statusText: asset.statusText,
-		headers: asset.headers,
+		headers,
 	});
 }
 
-export async function GET(request: Request) {
+export async function GET() {
 	const env = await getEnvAsync();
-	if (!getFeaturePolicy().customBranding) return getDefaultIcon(env);
+	if (!(await getLicenseEntitlements(env)).canCustomizeBranding) return getDefaultIcon(env);
 	try {
 		const [settings] = await getDb(env)
 			.select({ iconKey: appSettings.iconKey })
@@ -32,7 +35,8 @@ export async function GET(request: Request) {
 				return new Response(object.body, {
 					headers: {
 						"Content-Type": object.httpMetadata?.contentType ?? "image/png",
-						"Cache-Control": "no-cache",
+						// Changing the icon bumps the `v` query in this tab; other tabs pick it up within the hour.
+						"Cache-Control": "public, max-age=3600",
 						"X-Content-Type-Options": "nosniff",
 					},
 				});

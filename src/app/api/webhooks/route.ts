@@ -1,22 +1,27 @@
 import { NextResponse } from "next/server";
-import { count, desc, eq, max } from "drizzle-orm";
+import { count, desc, eq, inArray, max } from "drizzle-orm";
 import { getEnv } from "@/lib/cloudflare";
 import { getDb } from "@/db";
 import { webhookDeliveries, webhooks } from "@/db/schema";
 import { parseWebhookEvents } from "@/lib/email/webhooks";
 import { summariseDeliveryStats } from "./utils";
 import { requireSessionUser } from "@/lib/api/auth";
+import { isPrimaryAdmin } from "@/lib/auth/admin";
 import { newId } from "@/lib/ids";
 import { webhookSchema } from "@/lib/validators";
 import { readJsonBody } from "@/lib/http/request";
 import { RequestBodyTooLargeError } from "@/lib/http/errors";
 import { hasValidSessionMutationOrigin } from "@/lib/auth/origin";
+import { getSessionTokenFromRequestHeaders } from "@/lib/auth/session";
+import { authorizeSecurityChange } from "@/lib/auth/webauthn/authorize";
+import { authError } from "@/lib/http/auth-error";
 
 export async function GET(request: Request) {
 	const env = getEnv();
 	const auth = await requireSessionUser(env, request);
 	if (auth.error) return auth.error;
 	const user = auth.user;
+	if (!isPrimaryAdmin(user)) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 	const db = getDb(env);
 	const rows = await db
 		.select()
@@ -33,6 +38,7 @@ export async function GET(request: Request) {
 			lastAttemptAt: max(webhookDeliveries.lastAttemptAt),
 		})
 		.from(webhookDeliveries)
+		.where(inArray(webhookDeliveries.webhookId, db.select({ id: webhooks.id }).from(webhooks).where(eq(webhooks.userId, user.id))))
 		.groupBy(webhookDeliveries.webhookId, webhookDeliveries.status);
 
 	return NextResponse.json({
@@ -54,6 +60,7 @@ export async function POST(request: Request) {
 	const auth = await requireSessionUser(env, request);
 	if (auth.error) return auth.error;
 	const user = auth.user;
+	if (!isPrimaryAdmin(user)) return NextResponse.json({ error: "Forbidden" }, { status: 403 });
 	if (!hasValidSessionMutationOrigin(request)) return NextResponse.json({ error: "Invalid origin" }, { status: 403 });
 	let body: unknown;
 	try {
@@ -65,6 +72,11 @@ export async function POST(request: Request) {
 	const parsed = webhookSchema.safeParse(body);
 	if (!parsed.success) {
 		return NextResponse.json({ error: parsed.error.flatten() }, { status: 400 });
+	}
+
+	// A webhook copies message content to an outside URL: creating one needs fresh proof.
+	if (!(await authorizeSecurityChange(env, user, getSessionTokenFromRequestHeaders(request), parsed.data, "webhook.change"))) {
+		return authError("verification_failed", 401);
 	}
 
 	const secret = newId("whsec");

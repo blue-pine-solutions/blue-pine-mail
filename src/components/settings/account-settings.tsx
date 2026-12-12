@@ -1,14 +1,18 @@
 "use client";
 
+import { SettingRow } from "@/design-system";
 import { useEffect, useState } from "react";
-import { Skeleton } from "@/components/ui/skeleton";
-import { ForwardingEmailForm } from "./forwarding-email-form";
+import { useLanguage } from "@/components/language-provider";
+import { LanguageSelector } from "@/components/language-selector";
 import { MailboxSignatureForm } from "./mailbox-signature-form";
 import { ProfileForm } from "./profile-form";
+import { SettingsHeading } from "./settings-heading";
+import { TimeZoneForm } from "./time-zone-form";
 import type { AccountSettingsResponse } from "./types";
 import { loadAccountSettings } from "./utils";
 
 export function AccountSettings() {
+	const { t } = useLanguage();
 	const [user, setUser] = useState<AccountSettingsResponse["user"]>();
 	const [error, setError] = useState<string | null>(null);
 
@@ -20,64 +24,46 @@ export function AccountSettings() {
 				if (!cancelled) setUser(nextUser);
 			})
 			.catch((err) => {
-				if (!cancelled) setError(err instanceof Error ? err.message : "Failed to load account");
+				if (!cancelled) setError(err instanceof Error ? err.message : t("settings.account.loadFailed"));
 			});
 
 		return () => {
 			cancelled = true;
 		};
-	}, []);
+	}, [t]);
 
 	if (error) {
-		return <p className="py-8 text-sm text-red-600">{error}</p>;
-	}
-
-	if (!user) {
-		return (
-			<div className="space-y-6 py-4">
-				<Skeleton className="h-9 w-40" />
-				<Skeleton className="h-72 w-full rounded-3xl" />
-			</div>
-		);
+		return <p role="alert" className="py-8 text-sm text-red-600">{error}</p>;
 	}
 
 	return (
-		<div className="space-y-8 py-4">
+		<div className="space-y-12 pb-4">
+			<h1 className="sr-only">{t("settings.nav.account")}</h1>
 			{/* <div>
-				<h1 className="text-3xl font-medium text-neutral-900">Account</h1>
+				<h1 className="text-2xl md:text-3xl font-medium text-neutral-900">Account</h1>
 				<p className="mt-1 text-sm text-neutral-500">Manage your account details and sign-in password.</p>
 			</div> */}
 
 			<section className="space-y-4">
+				<SettingsHeading title={t("settings.account.detailsTitle")} description={t("settings.account.detailsDescription")} />
 				<div>
-					<h2 className="text-xl font-semibold text-neutral-900">Account details</h2>
-					<p className="mt-1 text-sm text-neutral-500">Manage your identity, recovery options, and email preferences.</p>
-				</div>
-				<div className="space-y-1 overflow-hidden rounded-3xl">
-					<ProfileForm
-						initialName={user.name}
-						initialResetEmail={user.resetEmail ?? ""}
-						email={user.email}
-					/>
+					<ProfileForm initialResetEmail={user ? user.resetEmail ?? "" : undefined} />
 
-					<div className="space-y-4 rounded-lg bg-white p-6">
-						<div>
-							<h3 className="text-lg font-semibold text-neutral-900">Forwarding email</h3>
-							<p className="mt-1 text-sm text-neutral-500">{user.canForwardEmail ? "Send a copy of incoming messages to another email address." : "Email forwarding is turned off for this deployment."}</p>
-						</div>
-						{user.canForwardEmail && <ForwardingEmailForm initialForwardingEmail={user.forwardingEmail ?? ""} />}
-					</div>
-
-					<div className="space-y-4 rounded-b-3xl rounded-t-lg bg-white p-6">
-						<div>
-							<h3 className="text-lg font-semibold text-neutral-900">Email signature</h3>
-							<p className="mt-1 text-sm text-neutral-500">Configure the signature for the inbox currently selected above.</p>
-						</div>
+					<div>
 					<MailboxSignatureForm />
 					</div>
 				</div>
 			</section>
 
+			<section className="space-y-4">
+				<SettingsHeading title={t("settings.account.generalTitle")} description={t("settings.account.generalDescription")} />
+				<div>
+					<SettingRow label={t("language.label")}>
+						<div className="[&>div]:px-0 [&_label]:sr-only"><LanguageSelector /></div>
+					</SettingRow>
+					<TimeZoneForm userId={user?.id} initialTimeZone={user?.timeZone} />
+				</div>
+			</section>
 		</div>
 	);
 }

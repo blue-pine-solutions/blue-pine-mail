@@ -1,10 +1,8 @@
 "use client";
 
-import { useEffect, useState } from "react";
+import { useState } from "react";
 import { useBranding } from "@/components/branding-provider";
-import { DEFAULT_LOGO } from "@/components/branding-provider-utils";
-import { SourceNotice } from "@/components/distribution/source-notice";
-import { isDefaultBranding } from "@/lib/branding/utils";
+import { LanguageSelector } from "@/components/language-selector";
 import type { AuthShellProps } from "./types";
 
 export function AuthShell({
@@ -18,54 +16,42 @@ export function AuthShell({
   const branding = useBranding();
   const [iconUrl, setIconUrl] = useState(branding.iconUrl);
   const [iconFailed, setIconFailed] = useState(false);
+  const [brandingIconUrl, setBrandingIconUrl] = useState(branding.iconUrl);
 
-  useEffect(() => {
+  // Start over with the new icon whenever the branding icon changes.
+  if (brandingIconUrl !== branding.iconUrl) {
+    setBrandingIconUrl(branding.iconUrl);
     setIconUrl(branding.iconUrl);
     setIconFailed(false);
-  }, [branding.iconUrl]);
+  }
 
   return (
-    <div className="min-h-dvh bg-[#f1f4fa] px-4 py-6 text-neutral-900 sm:px-6 lg:flex lg:flex-col lg:items-center lg:justify-center lg:px-10 lg:py-10">
-      <main className="mx-auto grid w-full max-w-6xl overflow-hidden rounded-4xl bg-white lg:grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)]">
+    <div className="min-h-dvh bg-[#f1f4fa] pt-[env(safe-area-inset-top)] pr-[env(safe-area-inset-right)] pl-[env(safe-area-inset-left)] text-neutral-900 sm:px-6 sm:py-6 lg:flex lg:items-center lg:px-10 lg:py-10">
+      <main className="mx-auto grid min-h-dvh w-full max-w-4xl grid-rows-[auto_1fr] overflow-hidden bg-white sm:min-h-0 sm:grid-rows-none sm:rounded-4xl lg:grid-cols-[minmax(0,0.92fr)_minmax(0,1.08fr)]">
         <section className="flex flex-col p-7 sm:p-10 lg:p-14">
-          {!branding.loaded ? (
-            <div className="h-8" aria-hidden="true" />
-          ) : isDefaultBranding(branding) ? (
-            <picture className="block w-36 sm:w-48 lg:w-72">
-              <source srcSet={DEFAULT_LOGO.webp} type="image/webp" />
-              <img
-                src={DEFAULT_LOGO.png}
-                width={DEFAULT_LOGO.width}
-                height={DEFAULT_LOGO.height}
-                alt={branding.appName}
-                className="h-auto w-full"
-              />
-            </picture>
-          ) : (
-            <div className="flex items-center gap-2">
-              <span className="flex items-center justify-center overflow-hidden">
-                {iconFailed ? (
-                  <Icon className="h-8 w-8 text-blue-600" />
-                ) : (
-                  <img
-                    src={iconUrl}
-                    onError={() => {
-                      if (iconUrl !== "/icon-96.png") setIconUrl("/icon-96.png");
-                      else setIconFailed(true);
-                    }}
-                    alt=""
-                    className="h-8 w-8 object-contain"
-                  />
-                )}
-              </span>
-              <span className="truncate text-md font-semibold text-neutral-800">
-                {branding.appName}
-              </span>
-            </div>
-          )}
+          <div className="flex items-center gap-2">
+            <span className="flex items-center justify-center overflow-hidden">
+              {iconFailed ? (
+                <Icon className="h-8 w-8 text-blue-600" />
+              ) : (
+                <img
+                  src={iconUrl}
+                  onError={() => {
+                    if (iconUrl !== "/icon-96.png") setIconUrl("/icon-96.png");
+                    else setIconFailed(true);
+                  }}
+                  alt=""
+                  className="h-8 w-8 object-contain"
+                />
+              )}
+            </span>
+            <span className="truncate text-md font-semibold text-neutral-800">
+              {branding.appName}
+            </span>
+          </div>
 
-          <div className="mt-2 lg:mt-8">
-            <h1 className="max-w-md text-xl font-medium leading-tight tracking-tight text-neutral-950 sm:text-4xl">
+          <div className="mt-10 sm:mt-6 lg:mt-8">
+            <h1 className="max-w-md text-3xl font-medium leading-tight tracking-tight text-neutral-950 sm:text-4xl">
               {title}
             </h1>
             {description && (
@@ -74,16 +60,20 @@ export function AuthShell({
               </p>
             )}
           </div>
+
+          <div className="mt-auto hidden pt-8 lg:block">
+            <LanguageSelector variant="text" />
+          </div>
         </section>
 
-        <section className="flex min-w-0 flex-col justify-center p-7 sm:p-10 lg:p-14">
+        <section className="flex min-w-0 flex-col justify-start px-7 pb-[max(1.75rem,env(safe-area-inset-bottom))] pt-0 sm:justify-center sm:p-10 lg:p-14">
           {steps && (
             <div className="mb-7 flex flex-wrap gap-2 text-xs font-semibold">
               {steps.map((step, index) => (
                 <span key={step.label} className="flex items-center gap-2">
                   <span
                     className={
-                      step.active ? "text-blue-700" : "text-neutral-400"
+                      step.active ? "text-blue-700" : "text-neutral-500"
                     }
                   >
                     {index + 1} {step.label}
@@ -101,9 +91,11 @@ export function AuthShell({
               {footer}
             </div>
           )}
+          <div className="mt-auto pt-8 lg:hidden">
+            <LanguageSelector variant="text" />
+          </div>
         </section>
       </main>
-      <SourceNotice className="mx-auto mt-4 w-full max-w-6xl text-center" />
     </div>
   );
 }

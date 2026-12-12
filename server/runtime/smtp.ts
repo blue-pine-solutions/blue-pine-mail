@@ -1,77 +1,29 @@
 import { readFileSync } from "node:fs";
-import type { Socket } from "node:net";
 import { SMTPServer } from "smtp-server";
 import type { SMTPServerSession } from "smtp-server";
-import { DISTRIBUTION } from "@/lib/distribution/identity";
 import { intakeIncomingMail } from "@/lib/email/intake";
 import { inboundAttachmentLimitReasonFromRaw } from "@/lib/email/inbound-attachments";
+import { recordRuleMatch, resolveInboundAddress } from "@/lib/email/routing";
+import { isPublicIpv4 } from "@/lib/spam/domain-utils";
+import { getDb } from "@/db";
+import { domains } from "@/db/schema";
+import { eq } from "drizzle-orm";
+import { verifySmtpAuthentication } from "./smtp-auth";
 import type { Mailer } from "./mailer";
 
-/**
- * Simultaneous inbound connections. Each in-flight message can hold up to SMTP_MAX_SIZE
- * (36 MiB by default), so this bounds worst-case DATA memory (about 0.9 GiB) in a process that
- * also serves the app, IMAP and submission, while leaving ample room for a self-hosted domain.
- */
-export const INBOUND_SMTP_MAX_CLIENTS = 25;
+const MAX_CLIENTS = 100;
+const MAX_CONNECTIONS_PER_IP = 10;
+const MAX_RECIPIENTS = 50;
+const SOCKET_TIMEOUT_MS = 60_000;
 
-/** Bytes read past the size limit (to answer 552 in protocol) before the connection is dropped. */
-export const INBOUND_DISCARD_ALLOWANCE_BYTES = 1024 * 1024;
-
-/**
- * Collects DATA chunks up to `limit` bytes. The first chunk that would take the message past the
- * limit discards everything held and nothing is kept afterwards, so retained memory never exceeds
- * `limit` however much more the peer sends. A message of exactly `limit` bytes is kept whole.
- */
-export class BoundedDataBuffer {
-	private chunks: Buffer[] = [];
-	private kept = 0;
-	private seen = 0;
-	private over = false;
-
-	constructor(private readonly limit: number) {}
-
-	push(chunk: Buffer) {
-		this.seen += chunk.length;
-		if (this.over) return;
-		if (this.kept + chunk.length > this.limit) {
-			this.over = true;
-			this.chunks = [];
-			this.kept = 0;
-			return;
-		}
-		this.chunks.push(chunk);
-		this.kept += chunk.length;
-	}
-
-	get oversized() {
-		return this.over;
-	}
-
-	/** Bytes the peer has sent so far, kept or not. */
-	get received() {
-		return this.seen;
-	}
-
-	/** Bytes currently retained. */
-	get retained() {
-		return this.kept;
-	}
-
-	/** The message, or null when it was oversized. */
-	take(): Buffer | null {
-		if (this.over) return null;
-		const message = Buffer.concat(this.chunks, this.kept);
-		this.chunks = [];
-		this.kept = 0;
-		return message;
-	}
-}
+/** Headers a sender can write but only the receiving side may vouch for. */
+const UNTRUSTED_HEADERS = ["authentication-results", "received-spf", "arc-authentication-results", "received"];
 
 /**
  * Receive mail directly on port 25 (or wherever SMTP_INBOUND_PORT points).
  * One inbound connection per message; each envelope recipient is handed to
- * the same intake the Cloudflare handler uses. Rejected mail gets a 550
- * during DATA, so the sender sees the routing rule's reason.
+ * the same intake the Cloudflare handler uses. A recipient a reject rule
+ * blocks gets a 550 at RCPT TO, so the sender sees the routing rule's reason.
  */
 export function startSmtpListener(
 	env: CloudflareEnv,
@@ -80,37 +32,67 @@ export function startSmtpListener(
 ) {
 	// STARTTLS is only offered with a real certificate; smtp-server's built-in
 	// one has a public private key, and advertising it would mislead senders.
-	// smtp-server does not expose the socket on the session; track them to drop a peer that floods DATA.
-	const sockets = new Map<string, Socket>();
-	const socketKey = (address: string | undefined, port: number | undefined) => `${(address ?? "").replace(/^::ffff:/, "")}|${port}`;
+	const connectionsByIp = new Map<string, number>();
+	// Only sessions that were admitted are counted, so rejected ones cannot decrement on close.
+	const admittedSessions = new Set<string>();
 	const server = new SMTPServer({
+		maxClients: MAX_CLIENTS,
+		socketTimeout: SOCKET_TIMEOUT_MS,
+		onConnect(session, callback) {
+			const ip = session.remoteAddress;
+			const count = (connectionsByIp.get(ip) ?? 0) + 1;
+			// maxClients in smtp-server admits one connection past the limit, so enforce it here too.
+			if (count > MAX_CONNECTIONS_PER_IP || admittedSessions.size >= MAX_CLIENTS) {
+				callback(Object.assign(new Error("Too many connections"), { responseCode: 421 }));
+				return;
+			}
+			admittedSessions.add(session.id);
+			connectionsByIp.set(ip, count);
+			callback();
+		},
+		onClose(session) {
+			if (!admittedSessions.delete(session.id)) return;
+			const ip = session.remoteAddress;
+			const count = (connectionsByIp.get(ip) ?? 1) - 1;
+			if (count <= 0) connectionsByIp.delete(ip);
+			else connectionsByIp.set(ip, count);
+		},
+		onRcptTo(address, session, callback) {
+			if (session.envelope.rcptTo.length >= MAX_RECIPIENTS) {
+				callback(Object.assign(new Error("Too many recipients"), { responseCode: 452 }));
+				return;
+			}
+			const from = session.envelope.mailFrom ? session.envelope.mailFrom.address : "";
+			recipientRejectReason(env, from, address.address).then(
+				(reason) => callback(reason ? Object.assign(new Error(reason), { responseCode: 550 }) : undefined),
+				(error) => {
+					console.error("SMTP recipient lookup failed", error);
+					callback(Object.assign(new Error("Temporary failure, try again later"), { responseCode: 451 }));
+				},
+			);
+		},
 		name: options.hostname,
 		authOptional: true,
 		disabledCommands: options.tls ? ["AUTH"] : ["AUTH", "STARTTLS"],
 		...(options.tls ? { key: readFileSync(options.tls.keyPath), cert: readFileSync(options.tls.certPath) } : {}),
 		size: options.maxSize,
-		maxClients: INBOUND_SMTP_MAX_CLIENTS,
-		banner: DISTRIBUTION.name,
+		banner: "Mailflare",
 		onData(stream, session: SMTPServerSession, callback) {
-			// smtp-server keeps emitting data after sizeExceeded, so the bound is enforced here: nothing is
-			// retained once the limit is crossed, and a peer that sends far past it is disconnected.
-			const data = new BoundedDataBuffer(options.maxSize);
-			let aborted = false;
+			const chunks: Buffer[] = [];
+			let received = 0;
 			stream.on("data", (chunk: Buffer) => {
-				if (aborted) return;
-				data.push(chunk);
-				if (data.received - options.maxSize > INBOUND_DISCARD_ALLOWANCE_BYTES) {
-					aborted = true;
-					sockets.get(socketKey(session.remoteAddress, session.remotePort))?.destroy();
-				}
+				// Stop buffering once over the limit; the 552 is sent when the stream ends.
+				received += chunk.length;
+				if (received <= options.maxSize) chunks.push(chunk);
+				else chunks.length = 0;
 			});
 			stream.on("end", async () => {
-				if (aborted) return;
-				const raw = stream.sizeExceeded ? null : data.take();
-				if (!raw) {
-					callback(Object.assign(new Error("Message exceeds size limit"), { responseCode: 552 }));
+				if (stream.sizeExceeded) {
+					const error = Object.assign(new Error("Message exceeds size limit"), { responseCode: 552 });
+					callback(error);
 					return;
 				}
+				const raw = Buffer.concat(chunks);
 				let attachmentLimitReason: string | null;
 				try {
 					attachmentLimitReason = await inboundAttachmentLimitReasonFromRaw(toArrayBuffer(raw));
@@ -125,17 +107,27 @@ export function startSmtpListener(
 				}
 				const from = session.envelope.mailFrom ? session.envelope.mailFrom.address : "";
 				const headers = parseHeaders(raw);
+				// No SPF/DKIM/DMARC verification happens here, so anything the sender wrote is untrusted.
+				for (const name of UNTRUSTED_HEADERS) delete headers[name];
+				const senderIp = isPublicIpv4(session.remoteAddress) ? session.remoteAddress : undefined;
+				const verdicts = await verifySmtpAuthentication(raw, {
+					ip: session.remoteAddress,
+					helo: session.hostNameAppearsAs,
+					sender: from,
+					mta: options.hostname,
+				});
+				// The stored copy must not pass for mail SES received. Forwards keep the original bytes (and signatures).
+				const stored = stripProviderTrace(raw);
 				let rejectReason: string | null = null;
 				for (const recipient of session.envelope.rcptTo) {
 					const result = await intakeIncomingMail(
 						env,
-						{ from, to: recipient.address, raw: toArrayBuffer(raw), headers },
+						{ from, to: recipient.address, raw: toArrayBuffer(stored), headers, senderIp, verdicts },
 						{
 							reject: (reason) => {
 								rejectReason = reason;
 							},
-							// Carry the headers intake asks for (the X-Mailflare-Forwarded loop guard), as the Worker and relay forwarders do.
-							forward: async (destination, extra) => mailer.sendRaw(from, destination, withAddedHeaders(raw, extra)),
+							forward: async (destination, extra) => mailer.sendRaw(from, destination, prependHeaders(raw, extra)),
 						},
 					).catch((error) => {
 						console.error(`SMTP intake failed for ${recipient.address}`, error);
@@ -154,18 +146,38 @@ export function startSmtpListener(
 			});
 		},
 	});
-	server.server.on("connection", (socket: Socket) => {
-		const key = socketKey(socket.remoteAddress, socket.remotePort);
-		sockets.set(key, socket);
-		socket.once("close", () => {
-			if (sockets.get(key) === socket) sockets.delete(key);
-		});
-	});
 	server.on("error", (error) => console.error("SMTP listener error", error));
 	server.listen(options.port, options.host ?? "0.0.0.0", () => {
 		console.log(`SMTP inbound listening on ${options.host ?? "0.0.0.0"}:${options.port}`);
 	});
 	return server;
+}
+
+/**
+ * Why a recipient is refused at RCPT TO, or null to accept it. Unknown domains are refused so
+ * nothing is buffered for mail we would drop anyway. Reject rules only look at the envelope, so
+ * they are applied here too: DATA has one reply for every recipient, and a 550 there would tell
+ * the sender that recipients we already stored never got the message.
+ */
+async function recipientRejectReason(env: CloudflareEnv, from: string, to: string): Promise<string | null> {
+	const db = getDb(env);
+	const hostname = to.slice(to.lastIndexOf("@") + 1).toLowerCase();
+	const [domain] = await db.select({ id: domains.id }).from(domains).where(eq(domains.hostname, hostname)).limit(1);
+	if (!domain) return "Relay access denied";
+	const decision = await resolveInboundAddress(db, to, from);
+	if (decision?.action !== "reject") return null;
+	if (decision.ruleId) await recordRuleMatch(db, decision.ruleId).catch(() => undefined);
+	return decision.rejectReason ?? "Message rejected by routing rule";
+}
+
+/** The message without the sender's own `X-SES-*` receipt headers. */
+export function stripProviderTrace(raw: Buffer): Buffer {
+	// Buffer.from keeps the bytes one to one; the Workers types do not know Buffer's own toString.
+	const text = Buffer.from(raw).toString("latin1");
+	const end = text.search(/\r?\n\r?\n/);
+	const block = end >= 0 ? text.slice(0, end) : text;
+	const cleaned = block.replace(/^x-ses-(?:receipt|spam-verdict|virus-verdict)[ \t]*:.*(?:\r?\n[ \t].*)*(?:\r?\n|$)/gim, "");
+	return cleaned === block ? raw : Buffer.from(cleaned + text.slice(block.length), "latin1");
 }
 
 /** Header map in the shape the Worker handler provides: lower-cased names, folded lines joined. */
@@ -184,40 +196,16 @@ export function parseHeaders(raw: Buffer): Record<string, string> {
 }
 
 /**
- * The raw message with `headers` added at the top of the header block. An existing
- * field of the same name (with any folded lines) is dropped first so each added
- * header appears once; every other byte, the body included, is kept as it was.
+ * Put extra headers on top of the raw message, the way the Worker's `message.forward(to, headers)`
+ * does. The X-Mailflare-Forwarded marker rides here; without it two mailboxes forwarding to each
+ * other bounce the message back and forth forever.
  */
-export function withAddedHeaders(raw: Buffer, headers: Record<string, string>): Buffer {
-	const entries = Object.entries(headers);
-	if (entries.length === 0) return raw;
-	for (const [name, value] of entries) {
-		if (!/^[!-9;-~]+$/.test(name) || /[\r\n]/.test(value)) throw new Error(`Invalid header: ${name}`);
-	}
-	// latin1 maps every byte to one character, so decoding and re-encoding is lossless.
-	// (The project's Buffer typings omit the encoding argument; mailer.ts works around it the same way.)
-	const text = (raw as unknown as { toString(encoding: string): string }).toString("latin1");
-	const firstBreak = text.indexOf("\n");
-	const newline = firstBreak > 0 && text[firstBreak - 1] === "\r" ? "\r\n" : firstBreak >= 0 ? "\n" : "\r\n";
-	const separator = text.search(/\r?\n\r?\n/);
-	let block = separator >= 0 ? text.slice(0, separator) : text;
-	let rest = separator >= 0 ? text.slice(separator) : "";
-	const trailingBreak = block.match(/\r?\n$/)?.[0] ?? "";
-	block = block.slice(0, block.length - trailingBreak.length);
-	rest = trailingBreak + rest;
-
-	const names = new Set(entries.map(([name]) => name.toLowerCase()));
-	const fields: string[] = [];
-	for (const line of block.match(/[^\n]*\n|[^\n]+$/g) ?? []) {
-		if (/^[ \t]/.test(line) && fields.length > 0) fields[fields.length - 1] += line;
-		else fields.push(line);
-	}
-	const kept = fields
-		.filter((field) => !names.has(field.slice(0, Math.max(field.indexOf(":"), 0)).trim().toLowerCase()))
-		.join("")
-		.replace(/\r?\n$/, "");
-	const added = entries.map(([name, value]) => `${name}: ${value}`).join(newline);
-	return Buffer.from(added + (kept ? newline + kept : "") + rest, "latin1");
+export function prependHeaders(raw: Buffer, headers: Record<string, string>): Buffer {
+	const lines = Object.entries(headers)
+		// A header value must not carry its own line breaks into the message.
+		.map(([name, value]) => `${name}: ${value.replace(/[\r\n]+/g, " ")}\r\n`)
+		.join("");
+	return lines ? Buffer.concat([Buffer.from(lines, "latin1"), raw]) : raw;
 }
 
 function toArrayBuffer(buffer: Buffer): ArrayBuffer {

@@ -1,4 +1,9 @@
+import { requestError } from "@/lib/http/client-error";
+import type { TranslationKey } from "@/lib/i18n/types";
+import { defaultTranslator, type Translator } from "@/lib/i18n/utils";
 import { authFetch } from "@/lib/auth/client";
+import { ruleErrorMessage } from "@/lib/email/mail-type-rule";
+import { formatUserDate } from "@/lib/time/utils";
 import type {
 	DomainRule,
 	DomainRuleField,
@@ -7,31 +12,32 @@ import type {
 	DomainRuleOperator,
 } from "./types";
 
-export const MATCH_FIELD_LABELS: Record<DomainRuleField, string> = {
-	recipient: "Recipient address",
-	sender: "Sender address",
-	title: "Subject",
-	content: "Body",
+export const MATCH_FIELD_LABELS: Record<DomainRuleField, TranslationKey> = {
+	recipient: "routing.field.recipient",
+	sender: "routing.field.sender",
+	title: "routing.field.title",
+	content: "routing.field.content",
+	mail_type: "rules.field.mailType",
 };
 
-export const MATCH_OPERATOR_LABELS: Record<DomainRuleOperator, string> = {
-	contains: "contains",
-	exact: "is exactly",
-	starts_with: "starts with",
-	ends_with: "ends with",
-	regex: "matches regex",
+export const MATCH_OPERATOR_LABELS: Record<DomainRuleOperator, TranslationKey> = {
+	contains: "routing.operator.contains",
+	exact: "routing.operator.exact",
+	starts_with: "routing.operator.starts_with",
+	ends_with: "routing.operator.ends_with",
+	regex: "routing.operator.regex",
 };
 
 export const ACTION_LABELS = {
-	store: "Deliver to mailbox",
-	forward: "Forward to address",
-	reject: "Reject / block",
-} as const;
+	store: "routing.action.store",
+	forward: "routing.action.forward",
+	reject: "routing.action.reject",
+} satisfies Record<DomainRule["action"], TranslationKey>;
 
 async function readJson<T>(res: Response): Promise<T> {
-	const json = (await res.json()) as T & { error?: unknown };
+	const json = (await res.json()) as T & { error?: unknown; code?: unknown };
 	if (!res.ok) {
-		throw new Error(typeof json.error === "string" ? json.error : "Request failed");
+		throw requestError({ error: ruleErrorMessage(json.error, defaultTranslator("routing.requestFailed")), code: json.code }, defaultTranslator("routing.requestFailed"));
 	}
 	return json;
 }
@@ -60,6 +66,8 @@ export async function createDomainRule(input: DomainRuleInput, mailboxId?: strin
 	return readJson(
 		await authFetch(domainRuleUrl(null, mailboxId), {
 			method: "POST",
+			// A 401 means "confirm it is you", not "signed out": the screen opens the step-up dialog.
+			redirectOnUnauthorized: false,
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(input),
 		}),
@@ -70,6 +78,7 @@ export async function updateDomainRule(id: string, input: DomainRuleInput, mailb
 	return readJson(
 		await authFetch(domainRuleUrl(id, mailboxId), {
 			method: "PATCH",
+			redirectOnUnauthorized: false,
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(input),
 		}),
@@ -80,29 +89,30 @@ export async function deleteDomainRule(id: string, mailboxId?: string) {
 	return readJson(await authFetch(domainRuleUrl(id, mailboxId), { method: "DELETE" }));
 }
 
-export function describeRule(rule: DomainRule, mailboxes: DomainRuleMailbox[], hostname: string): string {
+export function describeRule(rule: DomainRule, mailboxes: DomainRuleMailbox[], hostname: string, t: Translator = defaultTranslator): string {
 	const condition =
-		rule.matchValue === "*"
-			? "Any message"
-			: `${MATCH_FIELD_LABELS[rule.matchField]} ${MATCH_OPERATOR_LABELS[rule.matchOperator]} "${rule.matchValue}"`;
+		rule.matchField === "mail_type"
+			? t("rules.field.mailType")
+			: rule.matchValue === "*"
+			? t("routing.anyMessage")
+			: `${t(MATCH_FIELD_LABELS[rule.matchField])} ${t(MATCH_OPERATOR_LABELS[rule.matchOperator])} "${rule.matchValue}"`;
 
-	if (rule.action === "reject") return `${condition} → reject`;
+	if (rule.action === "reject") return t("routing.describe.reject", { condition });
 	if (rule.action === "forward") {
-		const copy = rule.keepCopy ? " and keep a copy" : "";
-		return `${condition} → forward to ${rule.forwardTo ?? "—"}${copy}`;
+		return t(rule.keepCopy ? "routing.describe.forwardCopy" : "routing.describe.forward", { condition, to: rule.forwardTo ?? "—" });
 	}
 	const mailbox = mailboxes.find((m) => m.id === rule.mailboxId);
 	const address = mailbox ? `${mailbox.localPart}@${hostname}` : "—";
-	return `${condition} → deliver to ${address}`;
+	return t("routing.describe.store", { condition, address });
 }
 
-export function formatLastMatched(value: DomainRule["lastMatchedAt"]): string {
-	if (value === null || value === undefined) return "Never";
+export function formatLastMatched(value: DomainRule["lastMatchedAt"], t: Translator = defaultTranslator): string {
+	if (value === null || value === undefined) return t("routing.never");
 	const numeric = typeof value === "number" ? value : Date.parse(String(value));
-	if (!Number.isFinite(numeric)) return "Never";
+	if (!Number.isFinite(numeric)) return t("routing.never");
 	// Drizzle timestamps serialise as seconds when they bypass the mapper.
 	const ms = numeric < 1e12 ? numeric * 1000 : numeric;
-	return new Date(ms).toLocaleString();
+	return formatUserDate(new Date(ms), { dateStyle: "medium", timeStyle: "short" });
 }
 
 export function emptyRuleInput(domainId: string): DomainRuleInput {

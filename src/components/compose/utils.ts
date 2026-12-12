@@ -26,6 +26,12 @@ export function buildSendFormData(input: {
 	/** Draft whose stored attachments should be sent with the message. */
 	draftId?: string | null;
 	scheduledAt?: Date | null;
+	/** Hold the send briefly so it can be cancelled. */
+	undoSend?: boolean;
+	/** Each plugin's options for this message. */
+	pluginOptions?: Record<string, Record<string, unknown>>;
+	/** Remind the sender after this many days without a reply. */
+	followUpDays?: number | null;
 }): FormData {
 	const form = new FormData();
 	form.set("from", input.from);
@@ -41,6 +47,9 @@ export function buildSendFormData(input: {
 	if (input.threading?.threadId) form.set("threadId", input.threading.threadId);
 	if (input.draftId) form.set("draftId", input.draftId);
 	if (input.scheduledAt) form.set("scheduledAt", input.scheduledAt.toISOString());
+	else if (input.undoSend) form.set("undoSend", "true");
+	if (input.pluginOptions && Object.keys(input.pluginOptions).length) form.set("pluginOptions", JSON.stringify(input.pluginOptions));
+	if (input.followUpDays) form.set("followUpDays", String(input.followUpDays));
 	for (const attachment of input.attachments) {
 		form.append("attachments", attachment.file);
 	}
