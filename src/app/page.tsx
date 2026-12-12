@@ -19,7 +19,7 @@ export async function generateMetadata(): Promise<Metadata> {
   const branding = await getHomeBranding();
   return {
     title: branding.appName,
-    icons: { icon: branding.hasCustomIcon ? "/api/branding/icon" : "/icon-96.png" },
+    icons: { icon: branding.hasCustomIcon ? "/api/branding/icon" : "/brand/blue-pine-mail-logo.png" },
   };
 }
 
@@ -56,7 +56,7 @@ export default async function HomePage() {
           className="flex items-center gap-3"
           aria-label={t("home.homeLabel", { app: branding.appName })}
         >
-          <img src={branding.hasCustomIcon ? "/api/branding/icon" : "/icon-96.png"} height={32} width={32} alt="" />
+          <img src={branding.hasCustomIcon ? "/api/branding/icon" : "/brand/blue-pine-mail-logo.png"} height={32} width={32} alt="" />
           <span className="hidden text-base font-semibold tracking-tight sm:inline">
             {branding.appName}
           </span>
